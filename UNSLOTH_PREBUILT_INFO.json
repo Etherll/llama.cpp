@@ -1,0 +1,233 @@
+{
+  "requested_tag": "latest",
+  "tag": "b13042",
+  "release_tag": "b13042-mix-4eb7550",
+  "published_repo": "unslothai/llama.cpp",
+  "asset": "app-b13042-mix-4eb7550-linux-x64-cuda13-newer.tar.gz",
+  "force_cpu": false,
+  "llama_backend": null,
+  "backend": "cuda",
+  "backend_request": "auto",
+  "asset_sha256": "580a42b8f12dea6c77ee78b8ace440284dd53c25c7b20512f7499bfaedab31cf",
+  "runtime_asset": null,
+  "source": "published",
+  "binary_repo": "unslothai/llama.cpp",
+  "binary_release_tag": "b13042-mix-4eb7550",
+  "source_asset": "llama.cpp-source-commit-68f5788850317cd4d7f1d6dc08e910b956ec261b.tar.gz",
+  "source_sha256": "2764e7f4837e1183d12390405c4dfbae9db91d1d8c343ad562a669627a3963fb",
+  "source_commit": "68f5788850317cd4d7f1d6dc08e910b956ec261b",
+  "source_commit_short": "68f5788",
+  "source_repo": "unslothai/llama.cpp",
+  "source_repo_url": "https://github.com/unslothai/llama.cpp",
+  "source_ref_kind": null,
+  "requested_source_ref": "b13042-mix-4eb7550",
+  "resolved_source_ref": "b13042-mix-4eb7550",
+  "ggml_tree": "35c31deb18f0df89020b567889e91dcfbf409b9d",
+  "bundle_profile": "cuda13-newer",
+  "runtime_line": "cuda13",
+  "torch_runtime_preference": "cuda13",
+  "coverage_class": "newer",
+  "gfx_target": null,
+  "mapped_targets": [],
+  "supported_sms": [
+    "86",
+    "89",
+    "90",
+    "100",
+    "103",
+    "120"
+  ],
+  "runtime_sha256": null,
+  "install_fingerprint": "9c32c932a0360c5695d375bd8bba04d2a9408e75b3b2227a0797efe37cb6691f",
+  "runtime_files": {
+    "build/bin/llama-server": {
+      "size": 26888,
+      "mtime_ns": 1796652879775492982,
+      "sha256": "effffadac9a8afb9995bd060061560f6be2ac16ff7dba4e836d078469c63b3e4"
+    },
+    "build/bin/llama-quantize": {
+      "size": 14600,
+      "mtime_ns": 1796652879775202418,
+      "sha256": "44bde8f099b4fc9d1f5a193c7e220be0c7812ab7f357e65042fd4dbb7b7ac1a9"
+    },
+    "build/bin/llama-diffusion-gemma-visual-server": {
+      "size": 112952,
+      "mtime_ns": 1796652879773430439,
+      "sha256": "f5c7b8c2672440285ba486bcb1dea276e0c739bcc1accb3bb1d22ae00bad6f5e"
+    },
+    "build/bin/llama-bench": {
+      "size": 14600,
+      "mtime_ns": 1796652879769608468
+    },
+    "build/bin/libggml-base.so.1": {
+      "size": 1048064,
+      "mtime_ns": 1796652879256722766
+    },
+    "build/bin/libggml-base.so.1.2.0": {
+      "size": 1048064,
+      "mtime_ns": 1796652879256722766
+    },
+    "build/bin/libggml-cpu-alderlake.so": {
+      "size": 1684368,
+      "mtime_ns": 1796652879261722864
+    },
+    "build/bin/libggml-cpu-cannonlake.so": {
+      "size": 1831000,
+      "mtime_ns": 1796652879265722943
+    },
+    "build/bin/libggml-cpu-cascadelake.so": {
+      "size": 1847088,
+      "mtime_ns": 1796652879270723042
+    },
+    "build/bin/libggml-cpu-cooperlake.so": {
+      "size": 1847160,
+      "mtime_ns": 1796652879275723141
+    },
+    "build/bin/libggml-cpu-haswell.so": {
+      "size": 1684368,
+      "mtime_ns": 1796652879279723220
+    },
+    "build/bin/libggml-cpu-icelake.so": {
+      "size": 1847088,
+      "mtime_ns": 1796652879283723299
+    },
+    "build/bin/libggml-cpu-ivybridge.so": {
+      "size": 1443128,
+      "mtime_ns": 1796652879287723378
+    },
+    "build/bin/libggml-cpu-piledriver.so": {
+      "size": 1439008,
+      "mtime_ns": 1796652879291723457
+    },
+    "build/bin/libggml-cpu-sandybridge.so": {
+      "size": 1416480,
+      "mtime_ns": 1796652879295723536
+    },
+    "build/bin/libggml-cpu-sapphirerapids.so": {
+      "size": 2113256,
+      "mtime_ns": 1796652879300723634
+    },
+    "build/bin/libggml-cpu-skylakex.so": {
+      "size": 1831000,
+      "mtime_ns": 1796652879305723733
+    },
+    "build/bin/libggml-cpu-sse42.so": {
+      "size": 1024120,
+      "mtime_ns": 1796652879307723773
+    },
+    "build/bin/libggml-cpu-x64.so": {
+      "size": 1024088,
+      "mtime_ns": 1796652879310723832
+    },
+    "build/bin/libggml-cpu-zen4.so": {
+      "size": 1847160,
+      "mtime_ns": 1796652879314723911
+    },
+    "build/bin/libggml-cuda.so": {
+      "size": 353454104,
+      "mtime_ns": 1796652879706731652
+    },
+    "build/bin/libggml-rpc.so": {
+      "size": 345064,
+      "mtime_ns": 1796652879708731691
+    },
+    "build/bin/libggml.so.1": {
+      "size": 51040,
+      "mtime_ns": 1796652879709064158
+    },
+    "build/bin/libggml.so.1.2.0": {
+      "size": 51040,
+      "mtime_ns": 1796652879709064158
+    },
+    "build/bin/libllama-batched-bench-impl.so": {
+      "size": 48904,
+      "mtime_ns": 1796652879709232020
+    },
+    "build/bin/libllama-bench-impl.so": {
+      "size": 491032,
+      "mtime_ns": 1796652879709731711
+    },
+    "build/bin/libllama-cli-impl.so": {
+      "size": 289840,
+      "mtime_ns": 1796652879710731731
+    },
+    "build/bin/libllama-common.so.1": {
+      "size": 7530080,
+      "mtime_ns": 1796652879728732086
+    },
+    "build/bin/libllama-common.so.1.1.1": {
+      "size": 7530080,
+      "mtime_ns": 1796652879728732086
+    },
+    "build/bin/libllama-completion-impl.so": {
+      "size": 150832,
+      "mtime_ns": 1796652879729732106
+    },
+    "build/bin/libllama-fit-params-impl.so": {
+      "size": 44304,
+      "mtime_ns": 1796652879730014883
+    },
+    "build/bin/libllama-perplexity-impl.so": {
+      "size": 171912,
+      "mtime_ns": 1796652879730231137
+    },
+    "build/bin/libllama-quantize-impl.so": {
+      "size": 111704,
+      "mtime_ns": 1796652879730740265
+    },
+    "build/bin/libllama-server-impl.so": {
+      "size": 5472672,
+      "mtime_ns": 1796652879744468245
+    },
+    "build/bin/libllama.so.1": {
+      "size": 6421008,
+      "mtime_ns": 1796652879759732698
+    },
+    "build/bin/libllama.so.1.1.1": {
+      "size": 6421008,
+      "mtime_ns": 1796652879759732698
+    },
+    "build/bin/libmtmd.so.1": {
+      "size": 3117472,
+      "mtime_ns": 1796652879768732876
+    },
+    "build/bin/libmtmd.so.1.1.1": {
+      "size": 3117472,
+      "mtime_ns": 1796652879768732876
+    },
+    "llama-server": {
+      "size": 26888,
+      "mtime_ns": 1796652879775492982,
+      "sha256": "effffadac9a8afb9995bd060061560f6be2ac16ff7dba4e836d078469c63b3e4"
+    },
+    "llama-quantize": {
+      "size": 14600,
+      "mtime_ns": 1796652879775202418,
+      "sha256": "44bde8f099b4fc9d1f5a193c7e220be0c7812ab7f357e65042fd4dbb7b7ac1a9"
+    }
+  },
+  "host_profile": {
+    "machine": "x86_64",
+    "has_usable_nvidia": true,
+    "has_physical_nvidia": true,
+    "driver_cuda_version": [
+      13,
+      5
+    ],
+    "compute_caps": [
+      "120"
+    ],
+    "has_rocm": false,
+    "rocm_runtime": null,
+    "rocm_gfx_target": null,
+    "rocm_gfx_targets": [],
+    "has_intel_gpu": false,
+    "has_amd_gpu_without_rocm": false,
+    "macos_version": null,
+    "cuda_runtime_lines": [
+      "cuda13"
+    ]
+  },
+  "prebuilt_fallback_used": false,
+  "installed_at_utc": "2026-12-07T14:14:40Z"
+}
