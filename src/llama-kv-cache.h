@@ -119,7 +119,19 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
+
+    // TKV (experiment): the device holds tkv_hot cells, see ggml-tkv.h
+    bool    tkv_enabled() const { return tkv != nullptr; }
+    uint32_t tkv_hot_cells() const { return tkv_hot; }
+    // compact indexer cache: one row per pool (the row of its last cell) followed by a ring for the other recent cells
+    bool    idx_compact() const { return idxc_ring > 0; }
+    int64_t idx_map_cell(int64_t cell) const { return cell % 4 == 3 ? cell/4 : (int64_t) idxc_pools + cell % idxc_ring; }
+    int32_t tkv_layer(int32_t il) const;
+    int32_t tkv_ident() const { return tkv_id; }
+    int64_t tkv_map_cell(int64_t cell) const;
+    // prefill ubatch size that keeps the picked groups of a ubatch inside the device scratch area
+    uint32_t tkv_ub_limit(uint32_t n_ubatch);
 
     //
     // llama_memory_i
@@ -314,6 +326,19 @@ private:
 
     const bool is_indexer = false;
 
+    const struct ggml_tkv_api * tkv_api = nullptr;
+    void *   tkv     = nullptr;
+    uint32_t tkv_hot = 0;
+    uint32_t tkv_dec = 0; // cells a small ubatch addresses
+    uint32_t tkv_ring = 0; // ring cells of one layer in the shared device tensor
+    uint32_t tkv_cache = 0, tkv_pcache = 0, tkv_scratch = 0; // decode cache, whole cache and spill cells of one layer
+    uint32_t tkv_fixed = 0;     // cells of a layer's region before the spill area
+    uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
+    uint32_t tkv_ub_cap = 0;
+    int32_t  tkv_id = 0;
+    uint32_t idxc_ring  = 0;
+    uint32_t idxc_pools = 0;
+
     // one SET_ROWS per stream: Vulkan without 64-bit indexing cannot run a merged write over a layer tensor > 4 GiB
     // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
     bool set_rows_per_stream = false;
@@ -442,6 +467,12 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    bool     tkv_enabled() const;
+    bool     idx_compact() const;
+    int64_t  idx_map_cell(int64_t cell) const;
+    int32_t  tkv_layer(int32_t il) const;
+    int32_t  tkv_ident() const;
+    int64_t  tkv_map_cell(int64_t cell) const;
     uint32_t get_n_kv_pos_contiguous() const;
     uint32_t get_n_kv_rows() const;
     uint32_t get_size() const;
