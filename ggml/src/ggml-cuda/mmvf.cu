@@ -29,7 +29,7 @@ static __global__ void mul_mat_vec_f(
     const T_y     * GGML_CUDA_RESTRICT y   = y_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
-    const int row         = blockIdx.x;
+    const int row         = blockIdx.x*blockDim.y + threadIdx.y;
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;
     const int tid         = threadIdx.x;
@@ -522,9 +522,20 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
+    // short rows: each warp computes its row exactly as a single-warp block would
+    int64_t rows_per_block = 1;
+    if (block_size_best == warp_size) {
+        for (const int64_t r : {8, 4, 2}) {
+            if (nrows % r == 0) {
+                rows_per_block = r;
+                break;
+            }
+        }
+    }
+
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
-    const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
-    const dim3 block_dims(block_size_best, 1, 1);
+    const dim3 block_nums(nrows/rows_per_block, nchannels_dst, nsamples_or_ntokens);
+    const dim3 block_dims(block_size_best, rows_per_block, 1);
     switch (block_size_best) {
         case   32: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 32, is_multi_token_id>
@@ -894,6 +905,13 @@ void ggml_cuda_op_mul_mat_vec_f(
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
 }
 
+// MMVF beats MMF at small batch when rows x batch <= 4096 (B200 measured); loses from 8192.
+static bool ggml_cuda_mmvf_blackwell_dc_small_rows(const int cc, const int64_t nrows, const int64_t ne11) {
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_BLACKWELL_DC_DECODE_TUNING") != nullptr;
+    return !disabled && GGML_CUDA_CC_HAS_SMALL_BATCH_TUNING(cc) && ne11 >= 2 && ne11 <= MMVF_MAX_BATCH_SIZE &&
+        nrows >= 64 && nrows*ne11 <= 4096;
+}
+
 bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, int cc, int warp_size, int64_t ne11, bool mul_mat_id) {
     const ggml_type type_src0 = src0->type;
     const int64_t * src0_ne = src0->ne;
@@ -935,6 +953,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
     switch (type_src0) {
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                if (ggml_cuda_mmvf_blackwell_dc_small_rows(cc, src0_ne[1], ne11)) {
+                    return true;
+                }
                 if (ampere_mma_available(cc)) {
                     return ne11 <= 3;
                 }
@@ -952,6 +973,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         case GGML_TYPE_F16:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                 const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
+                if (src0_small && ggml_cuda_mmvf_blackwell_dc_small_rows(cc, src0_ne[1], ne11)) {
+                    return true;
+                }
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
                 if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
@@ -985,6 +1009,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         case GGML_TYPE_BF16:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                 const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
+                if (src0_small && ggml_cuda_mmvf_blackwell_dc_small_rows(cc, src0_ne[1], ne11)) {
+                    return true;
+                }
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
                 if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;

@@ -17,6 +17,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <thread>
 #include <string>
 #include <unordered_set>
 
@@ -133,8 +135,62 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
 // impl
 
+bool llm_graph_host_rows_supported(const ggml_tensor * tab) {
+    if (!tab || !tab->buffer || !tab->data || !ggml_backend_buffer_is_host(tab->buffer) || tab->view_src) {
+        return false;
+    }
+    if (tab->nb[0] != ggml_type_size(tab->type) || tab->ne[2] != 1 || tab->ne[3] != 1) {
+        return false;
+    }
+    return tab->type == GGML_TYPE_F32 || ggml_get_type_traits(tab->type)->to_float != nullptr;
+}
+
+void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst) {
+    const int64_t nc = tab->ne[0];
+    const ggml_to_float_t to_float = tab->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(tab->type)->to_float;
+
+    auto run = [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; ++i) {
+            const int64_t r = ids[i];
+            GGML_ASSERT(r >= 0 && r < tab->ne[1]);
+            const char * src = (const char *) tab->data + r*tab->nb[1];
+            if (to_float) {
+                to_float(src, dst + i*nc, nc);
+            } else {
+                memcpy(dst + i*nc, src, nc*sizeof(float));
+            }
+        }
+    };
+
+    // split prompt-sized gathers over a few threads (the CPU GET_ROWS they replace is multi-threaded)
+    const int64_t n_elem = n_ids*nc;
+    const int     n_thr  = (int) std::min<int64_t>(8, std::max<int64_t>(1, n_elem >> 18));
+    if (n_thr <= 1) {
+        run(0, n_ids);
+        return;
+    }
+    std::vector<std::thread> workers;
+    const int64_t per = (n_ids + n_thr - 1)/n_thr;
+    for (int t = 1; t < n_thr; ++t) {
+        const int64_t i0 = std::min<int64_t>(n_ids, t*per);
+        const int64_t i1 = std::min<int64_t>(n_ids, i0 + per);
+        workers.emplace_back(run, i0, i1);
+    }
+    run(0, std::min<int64_t>(n_ids, per));
+    for (auto & w : workers) {
+        w.join();
+    }
+}
+
 void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
-    if (ubatch->token) {
+    if (ubatch->token && tok_host) {
+        GGML_ASSERT(!ubatch->is_mixed());
+        const int64_t n_tokens = ubatch->n_tokens;
+
+        tok_rows.resize(n_tokens*n_embd);
+        llm_graph_host_get_rows(tok_host, ubatch->token, n_tokens, tok_rows.data());
+        ggml_backend_tensor_set(embd, tok_rows.data(), 0, tok_rows.size()*sizeof(float));
+    } else if (ubatch->token) {
         const int64_t n_tokens = ubatch->n_tokens;
 
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
@@ -146,7 +202,7 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(embd_rows, ubatch->embd_row, 0, n_tokens*ggml_element_size(embd_rows));
     }
 
-    if (ubatch->embd && embd && !ubatch->is_mixed()) {
+    if (ubatch->embd && embd && !ubatch->is_mixed() && !(tok_host && ubatch->token)) {
         GGML_ASSERT(n_embd == embd->ne[0]);
 
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1491,6 +1547,12 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
+    for (int i = 0; i < 2; ++i) {
+        if (self_k_pos[i] && self_k_pos[i]->buffer) {
+            (i ? attn_ctx->get_swa() : attn_ctx->get_base())->set_input_cell_pos(self_k_pos[i], ubatch);
+        }
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1503,6 +1565,26 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    }
+
+    // padded banded: query i is at cell n_kv_used - n_tokens + i, the op aligns it to n_kv - n_tokens + i,
+    // so band column j holds distance j - (n_kv - n_kv_used)
+    for (int i = 0; i < 2; ++i) {
+        ggml_tensor * shift = self_rel_shift[i];
+        if (!shift || !shift->buffer) {
+            continue;
+        }
+        const auto *   kv_ctx = i ? attn_ctx->get_swa() : attn_ctx->get_base();
+        const uint32_t n_used = kv_ctx->get_n_kv_pos_contiguous();
+        const int32_t  ext    = i ? extent_swa : extent;
+        GGML_ASSERT(n_used > 0 && n_used <= n_kv_banded[i] && n_kv_banded[i] - n_used < n_rel_pad);
+        GGML_ASSERT(shift->ne[0] == ext + (int64_t) n_rel_pad);
+        const int32_t delta = n_kv_banded[i] - n_used;
+        std::vector<int32_t> data(shift->ne[0]);
+        for (int32_t j = 0; j < (int32_t) data.size(); ++j) {
+            data[j] = j >= delta && j - delta < ext ? j - delta : ext;
+        }
+        ggml_backend_tensor_set(shift, data.data(), 0, ggml_nbytes(shift));
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1518,6 +1600,70 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+}
+
+uint32_t llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(
+        const llama_kv_cache_context * kv, const llama_ubatch & ubatch, bool & use_pos) const {
+    // one sequence whose cells are its positions: the cell distance is the position distance
+    const uint32_t n_used = ubatch.n_seqs_unq == 1 ? kv->get_n_kv_pos_contiguous() : 0;
+    use_pos = banded_pos != 0 && (n_used == 0 || banded_pos == 2);
+    if (use_pos) {
+        return kv->get_n_kv();
+    }
+    if (!banded_pad || n_used == 0) {
+        return n_used;
+    }
+    // padded: the shift table covers a padding of less than n_rel_pad cells, one sequence alone in the cache always
+    // fits; else the positions, if allowed
+    const uint32_t n_kv = kv->get_n_kv();
+    if (n_used <= n_kv && n_kv - n_used < n_rel_pad) {
+        return n_kv;
+    }
+    use_pos = banded_pos != 0;
+    return use_pos ? n_kv : 0;
+}
+
+void llm_graph_input_mem_hybrid_iswa_rel::get_n_kv_banded(const llama_kv_cache_iswa_context * kv,
+        const llama_ubatch & ubatch, uint32_t (&n)[2], bool (&use_pos)[2]) const {
+    for (int i = 0; i < 2; ++i) {
+        n[i]       = 0;
+        use_pos[i] = false;
+    }
+    if (!banded) {
+        return;
+    }
+    for (int i = 0; i < (banded_swa_dense ? 1 : 2); ++i) {
+        // without the positions a ubatch of several sequences is dense at runtime, so the reserved worst case
+        // (a ubatch of every sequence) is dense too, else the dense graph outgrows the reserved buffer
+        n[i] = get_n_kv_banded(i ? kv->get_swa() : kv->get_base(), ubatch, use_pos[i]);
+    }
+    const uint32_t n_tokens = ubatch.n_tokens;
+    // the reserve graph: the cache offers the banded path for a ubatch of placeholder positions (all 0),
+    // while at runtime it does so only for consecutive ones
+    if (n[0] > 0 && n_tokens > 1 && ubatch.pos[0] == ubatch.pos[n_tokens - 1]) {
+        if (banded_pos) {
+            // a gap, several sequences or a wrapped SWA cache take the positions at runtime: reserve that graph,
+            // it holds the contiguous one
+            for (int i = 0; i < 2; ++i) {
+                if (!use_pos[i]) {
+                    n[i]       = (i ? kv->get_swa() : kv->get_base())->get_n_kv();
+                    use_pos[i] = true;
+                }
+            }
+        } else {
+            // without the positions a cache whose cells are not the positions is dense: a wrapped SWA cache,
+            // a sequence that does not start at cell 0
+            n[0] = 0;
+            n[1] = 0;
+        }
+    }
+    // a padded span of 2 or more tokens (drafts, prompt tails) of the full-attention cache takes the positions when the
+    // causal attention applies: it then needs neither the shift table nor the n_kv x n_tokens mask, which the reserve graph
+    // (a full ubatch, causal) does not hold, so the first such span would grow the compute buffers
+    if (banded_causal_ok && banded_pad && n_tokens > 1 && banded_pos != 0 && n[0] > 0 && !use_pos[0]) {
+        n[0]       = kv->get_base()->get_n_kv();
+        use_pos[0] = true;
+    }
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1550,6 +1696,16 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= self_rel_pos_swa->ne[0] == attn_ctx->get_swa()->get_n_kv();
     res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+
+    if (banded) {
+        uint32_t n[2];
+        bool     use_pos[2];
+        get_n_kv_banded(attn_ctx, params.ubatch, n, use_pos);
+        for (int i = 0; i < 2; ++i) {
+            res &= n[i] == n_kv_banded[i];
+            res &= use_pos[i] == (self_k_pos[i] != nullptr);
+        }
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -1907,7 +2063,8 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
 
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
-          ggml_tensor * cur) const {
+          ggml_tensor * cur,
+        enum ggml_prec   prec) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
@@ -1917,6 +2074,11 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+
+    if (prec != GGML_PREC_UNDEFINED) {
+        // explicit precision wins; set on the base MUL_MAT before scale/LoRA changes the root op
+        ggml_prec_set_acc(res, prec);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);
@@ -2553,6 +2715,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (arch == LLM_ARCH_DEEPSEEK41) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
+        } else if (arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_single_pass) {
+            // DeepSeek-V4.1 draft: the same router normalisation as LLM_ARCH_DEEPSEEK41
+            weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
         } else if (hparams.expert_weights_norm_eps > 0.0f) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else {
@@ -2592,8 +2757,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+    const llama_moe_cache_layer cache_layer = { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn };
+    if (moe_cache != nullptr) {
+        selected_experts = moe_cache->build_seed_ids(*this, cache_layer, selected_experts);
+    }
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, cache_layer, selected_experts);
+    if (cache.slots != nullptr && cache.cpu_ids == nullptr) {
+        // biases are read from their device copies, so the layer does not go back to the host
+        for (ggml_tensor ** t : { &up_exps_b, &gate_exps_b, &down_exps_b, &gate_up_exps_b }) {
+            if (ggml_tensor * dev = moe_cache->get_resident(*t)) {
+                *t = dev;
+            }
+        }
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2826,7 +3003,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 // input embeddings with optional lora
-ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale) const {
+ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float tok_scale, bool host_gather) const {
     const int64_t n_embd_inp = hparams.n_embd_inp();
     const int64_t n_embd     = hparams.n_embd;
 
@@ -2839,6 +3016,12 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
 
     const int64_t n_tok_rows = has_mixed ? llm_graph_n_tok_rows(ubatch) : 0;
+
+    bool tok_host = host_gather && !has_mixed && n_embd_inp == n_embd && llm_graph_host_rows_supported(tok_embd) &&
+        tok_embd->ne[0] == n_embd && !(hdmd && hdmd->inv.count(tok_embd));
+    for (const auto & lora : *loras) {
+        tok_host = tok_host && lora.first->get_weight(tok_embd) == nullptr;
+    }
 
     // we have 3 standard paths to produce the input embeddings for the first layer:
     // - embd0: extract from the token embeddings weight (`tok_embd`) using the input token ids
@@ -2869,9 +3052,14 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // the embeddings placeholders for the 3 paths
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
-    {
+    if (tok_host) {
+        inp->tok_host = tok_embd;
+        embd0 = inp->embd;
+    } else {
         embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
         ggml_build_forward_order(gf, embd0);
+    }
+    {
 
         embd1 = inp->embd;
 
@@ -2925,7 +3113,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     std::array<ggml_tensor *, 3> inps = {};
 
     // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    inps[0] = tok_host ? embd0 : build_tok(embd0, inp->tokens);
 
     // vector embeddings path (ubatch.embd != nullptr)
     inps[1] = embd1;
@@ -3293,6 +3481,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                 bias_dense = ggml_get_rows(ctx0, bias_table, bias_idxs);
                 bias_dense = ggml_reshape_4d(ctx0, bias_dense, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
                 bias_dense = ggml_permute(ctx0, bias_dense, 2, 0, 1, 3);
+            }
+            if (model.arch == LLM_ARCH_INKLING && kq_mask->type != GGML_TYPE_F32) {
+                // the Inkling relative bias stays F32 (the F16 mask of flash attention would round it)
+                kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
             }
             bias_dense = ggml_cast(ctx0, bias_dense, kq_mask->type);
             cb(bias_dense, "kq_bias", il);
@@ -4544,7 +4736,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        int64_t       i_row) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4553,6 +4746,26 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    if (bias->ne[2] != bias_idxs->ne[1]) {
+        // a chunk of query rows from i_row on: its rows of the mask and of the distances, in each stream
+        ggml_tensor * kq_mask = attn_mask.raw;
+        const int64_t n_stream     = kq_mask->ne[3];
+        const int64_t n_seq_tokens = bias_idxs->ne[1]/n_stream;
+        const int64_t n_rows       = bias->ne[2]/n_stream;
+        ggml_tensor *& dev = inp->self_rel_pos_dev[is_swa];
+        if (!dev) {
+            dev = ggml_cont(ctx0, bias_idxs);
+        }
+        ggml_tensor * rel_pos = ggml_cont(ctx0, ggml_view_3d(ctx0, dev, dev->ne[0], n_rows, n_stream,
+                dev->nb[1], n_seq_tokens*dev->nb[1], i_row*dev->nb[1]));
+        rel_pos = ggml_reshape_2d(ctx0, rel_pos, rel_pos->ne[0], n_rows*n_stream);
+        kq_mask = ggml_cont(ctx0, ggml_view_4d(ctx0, kq_mask, kq_mask->ne[0], n_rows, kq_mask->ne[2], kq_mask->ne[3],
+                kq_mask->nb[1], kq_mask->nb[2], kq_mask->nb[3], i_row*kq_mask->nb[1]));
+
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr,
+                sinks, nullptr, kq_scale, il, bias, rel_pos);
+    }
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);
@@ -4817,6 +5030,15 @@ void llm_graph_context::build_sampling() const {
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            // flag the outputs of every chain, active or not: the graph keeps its topology across ubatches, so the
+            // allocator can reuse the tensor addresses of a graph built for a different set of active chains, and an
+            // output that was an intermediate there (freed and overwritten by the next chain) would alias here
+            for (ggml_tensor * t : { data.sampled, data.probs, data.logits, data.candidates }) {
+                if (t != nullptr && t != logits_seq) {
+                    ggml_set_output(t);
+                }
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }

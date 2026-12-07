@@ -25,6 +25,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -64,6 +65,11 @@
 #define GGML_CUDA_CC_OFFSET_AMD      0x1000000
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
 #define GGML_CUDA_CC_IS_NVIDIA(cc)   (cc < GGML_CUDA_CC_OFFSET_MTHREADS)
+
+#define GGML_CUDA_CC_IS_BLACKWELL_DC(cc) (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 1000 && cc < 1100)
+// Hopper (9.x) is excluded: not measured, so it keeps the previous kernel choice.
+#define GGML_CUDA_CC_HAS_SMALL_BATCH_TUNING(cc) (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING && \
+    !(cc >= GGML_CUDA_CC_HOPPER && cc < 1000))
 
 // AMD
 // GCN/CDNA, wave size is 64
@@ -1339,6 +1345,27 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ1_M> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ1_XS> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR1_XS;
+    static constexpr int qi = QI1_XS;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ1_XXS> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR1_XXS;
+    static constexpr int qi = QI1_XXS;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ1_XXXS> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = QR1_XXXS;
+    static constexpr int qi = QI1_XXXS;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ4_NL> {
     static constexpr int qk = QK4_NL;
     static constexpr int qr = QR4_NL;
@@ -1466,6 +1493,44 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+struct ggml_cuda_src1_cache {
+    bool                enabled = false;
+    const ggml_tensor * src1    = nullptr;
+    const void        * data    = nullptr;
+    int64_t             ne[GGML_MAX_DIMS] = {};
+    size_t              nb[GGML_MAX_DIMS] = {};
+    int                 layout  = -1;
+    ggml_cuda_pool    * pool    = nullptr;
+    void              * ptr     = nullptr;
+    size_t              size    = 0;
+    int64_t             n_hit   = 0;
+    int64_t             n_miss  = 0;
+
+    void release() {
+        if (ptr) {
+            pool->free(ptr, size);
+        }
+        src1 = nullptr;
+        data = nullptr;
+        pool = nullptr;
+        ptr  = nullptr;
+        size = 0;
+    }
+
+    void invalidate_if_written(const ggml_tensor * node) {
+        if (!src1 || !node->data) {
+            return;
+        }
+        const char * lo  = (const char *) data;
+        const char * hi  = lo + ggml_nbytes(src1);
+        const char * nlo = (const char *) node->data;
+        const char * nhi = nlo + ggml_nbytes(node);
+        if (nlo < hi && lo < nhi) {
+            release();
+        }
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1481,16 +1546,18 @@ struct ggml_backend_cuda_context {
 
     int curr_stream_no = 0;
 
+    // a graph was computed with this instance (a copy-only instance, e.g. the scheduler copy queue, is not a compute instance)
+    bool computes = false;
+
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // only the time-based sweep bounds this map: a count cap would evict in-use graphs (tensor split needs ~2 * n_layers + 1 per device and shape)
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(uint64_t graph_key, int64_t time_now = ggml_time_us());
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
@@ -1550,6 +1617,8 @@ struct ggml_backend_cuda_context {
     }
 #endif
 
+    ggml_cuda_src1_cache src1_cache;
+
     // pool
     std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
 
@@ -1566,6 +1635,31 @@ struct ggml_backend_cuda_context {
         return pool(device);
     }
 };
+
+// Cache-owned buffer for src1 in q8_1 `layout` (nullptr if not cacheable); *hit: it already holds src1, skip quantizing.
+static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
+    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    *hit = false;
+    if (!c.enabled || !ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    if (c.src1 == src1 && c.data == src1->data && c.layout == layout && c.size >= nbytes && c.pool == &ctx.pool() &&
+            memcmp(c.ne, src1->ne, sizeof(c.ne)) == 0 && memcmp(c.nb, src1->nb, sizeof(c.nb)) == 0) {
+        *hit = true;
+        c.n_hit++;
+        return c.ptr;
+    }
+    c.release();
+    c.pool   = &ctx.pool();
+    c.ptr    = c.pool->alloc(nbytes, &c.size);
+    c.src1   = src1;
+    c.data   = src1->data;
+    c.layout = layout;
+    memcpy(c.ne, src1->ne, sizeof(c.ne));
+    memcpy(c.nb, src1->nb, sizeof(c.nb));
+    c.n_miss++;
+    return c.ptr;
+}
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr;

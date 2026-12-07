@@ -7,6 +7,8 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include "ggml-cpp.h"
+
 #include <map>
 #include <memory>
 #include <string>
@@ -425,6 +427,7 @@ struct llama_layer {
     struct ggml_tensor * dflash_wk_ctx          = nullptr;
     struct ggml_tensor * dflash_wv_ctx          = nullptr;
     struct ggml_tensor * dflash_attn_k_ctx_norm = nullptr;
+    struct ggml_tensor * dflare_norm            = nullptr; // fused Inkling2 DSpark: norm of the per-layer feature mix
 
     struct ggml_tensor * lilicorr_attn_norm       = nullptr;
     struct ggml_tensor * lilicorr_mlp_norm        = nullptr;
@@ -660,6 +663,9 @@ struct llama_layer {
     struct ggml_tensor * mudd_up          = nullptr;
     struct ggml_tensor * mudd_up_b        = nullptr;
 
+    // diffusion-gemma encoder-mode per-layer output scale (prompt positions)
+    struct ggml_tensor * enc_out_scale = nullptr;
+
     // inkling2
     struct ggml_tensor * attn_rel         = nullptr;
     struct ggml_tensor * attn_rel_bias    = nullptr;
@@ -689,6 +695,15 @@ struct llama_layer {
     struct llama_layer_nextn nextn;
 
     struct llama_layer_switch_lora switch_lora;
+
+    // inkling (private arch)
+    struct ggml_tensor * wr             = nullptr; // attn_r  [n_embd, n_head*d_rel]
+    struct ggml_tensor * attn_rel_proj  = nullptr; // [rel_extent, d_rel] (checkpoint [d_rel, E] orientation)
+    struct ggml_tensor * shortconv_k    = nullptr; // [K, kvw]
+    struct ggml_tensor * shortconv_v    = nullptr; // [K, kvw]
+    struct ggml_tensor * shortconv_attn = nullptr; // [K, n_embd]
+    struct ggml_tensor * shortconv_mlp  = nullptr; // [K, n_embd]
+    struct ggml_tensor * ffn_gscale     = nullptr; // F32 [1]
 };
 
 struct llama_device {
@@ -863,6 +878,12 @@ struct llama_model {
     // hrm-text initial low-cycle state
     struct ggml_tensor * hrm_z_l_init = nullptr;
 
+    // diffusion-gemma self-conditioning gated MLP (model-level, decoder-only)
+    struct ggml_tensor * sc_pre_norm = nullptr;
+    struct ggml_tensor * sc_gate     = nullptr;
+    struct ggml_tensor * sc_up       = nullptr;
+    struct ggml_tensor * sc_down     = nullptr;
+
     // metis16 hyper-connection stream embeddings, depth memory and continuation head
     struct ggml_tensor * stream_embd             = nullptr;
     struct ggml_tensor * depth_mem_state_write   = nullptr;
@@ -938,6 +959,10 @@ struct llama_model {
     struct ggml_tensor * dspark_markov_w2_b      = nullptr;
     struct ggml_tensor * dspark_markov_ctx_mix   = nullptr; // rnn markov head: f_rnn from target features
     struct ggml_tensor * dspark_markov_ctx_norm  = nullptr;
+    struct ggml_tensor * dspark_fuse         = nullptr;
+    struct ggml_tensor * dspark_norm         = nullptr;
+    struct ggml_tensor * dspark_hidden_out   = nullptr;
+    struct ggml_tensor * dspark_hidden_out_b = nullptr;
 
     // zaya1
     struct ggml_tensor * res_scale_in   = nullptr;
@@ -1045,9 +1070,15 @@ struct llama_model {
     // total number of parameters in the model
     uint64_t n_elements() const;
 
+    // see llama_model_host_fixed_weights
+    void host_fixed_weights(size_t & input, size_t & lazy) const;
+
     void print_info() const;
 
     ggml_backend_dev_t dev_layer(int il) const;
+
+    // keeps a buffer that model tensors were moved into after loading (for example by the MoE cache) alive as long as the model
+    void adopt_buffer(ggml_backend_buffer_ptr buf) const;
     ggml_backend_dev_t dev_output() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
@@ -1078,6 +1109,12 @@ struct llama_model {
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+
+    // the layer whose weights layer il uses (looped layers share the weights of their first visit)
+    virtual int32_t layer_weights(int32_t il) const { return il; }
+
+    // layers that hold weights: the unit of n_gpu_layers and of the device splits
+    uint32_t n_layer_weights() const;
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
@@ -1150,6 +1187,10 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: give the weights of a type that needs a weight scale, whose file has none, a scale of 1.0
+    void load_tensors_default_scales(
+            const std::map<std::string, std::pair<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>>> & weights, bool no_alloc);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

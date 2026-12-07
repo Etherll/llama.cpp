@@ -256,6 +256,48 @@ llama_context::llama_context(
         }
     }
 
+    // not via ctx_other: for draft-mtp that means the draft shares the target's memory
+    cparams.model_tgt    = nullptr;
+    cparams.tok_embd_tgt = nullptr;
+    cparams.output_tgt   = nullptr;
+    // a vocab-only model has no tensors at all
+    if (!hparams.vocab_only && model.arch == LLM_ARCH_QWEN4EXP && (model.tok_embd == nullptr || model.output == nullptr)) {
+        const llama_model * tgt = params.ctx_other ? llama_get_model(params.ctx_other) : nullptr;
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && tgt == nullptr && model.no_alloc()) {
+            // memory fitting measures the head without a live target
+            // the borrowed tensors get placeholders in an empty buffer on the output device, so they count as zero here
+            // the target already counts their memory, while the KV cache and compute buffers of the head are measured as usual
+            const int64_t n_embd  = model.hparams.n_embd;
+            const int64_t n_vocab = model.vocab.n_tokens();
+            ggml_init_params ip = {
+                /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            ctx_tgt_placeholder.reset(ggml_init(ip));
+            ggml_tensor * tok_embd = ggml_new_tensor_2d(ctx_tgt_placeholder.get(), GGML_TYPE_F16, n_embd, n_vocab);
+            ggml_tensor * output   = ggml_new_tensor_2d(ctx_tgt_placeholder.get(), GGML_TYPE_F16, n_embd, n_vocab);
+            ggml_set_name(tok_embd, "token_embd_tgt");
+            ggml_set_name(output,   "output_tgt");
+            buf_tgt_placeholder.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(model.dev_output()), 0));
+            if (!buf_tgt_placeholder) {
+                throw std::runtime_error("failed to allocate the placeholder buffer for the target tensors");
+            }
+            tok_embd->buffer = buf_tgt_placeholder.get();
+            output->buffer   = buf_tgt_placeholder.get();
+            cparams.tok_embd_tgt = tok_embd;
+            cparams.output_tgt   = output;
+        } else {
+            if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || !tgt || !tgt->tok_embd || !tgt->output ||
+                tgt->hparams.n_embd != model.hparams.n_embd || tgt->vocab.n_tokens() != model.vocab.n_tokens()) {
+                throw std::runtime_error(model.arch_name() + " head without token_embd/output only works as an MTP draft (--spec-type draft-mtp) of a matching target");
+            }
+            cparams.model_tgt    = tgt;
+            cparams.tok_embd_tgt = tgt->tok_embd;
+            cparams.output_tgt   = tgt->output;
+        }
+    }
+
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
         cparams.rope_scaling_type = hparams.rope_scaling_type_train;
     }
@@ -367,6 +409,11 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;
         }
+
+        // the banded op and the kq_b fallback index the KQ mask by cell, not by kv_rows
+        if (model.arch == LLM_ARCH_INKLING) {
+            cparams.auto_fkvr = false;
+        }
     }
 
     // initialized later
@@ -389,6 +436,24 @@ llama_context::llama_context(
         if (cparams.moe_random_routing && hparams.n_expert > 0) {
             LLAMA_LOG_WARN("%s: MoE random routing enabled - the output is not valid, use for benchmarks only\n", __func__);
         }
+    }
+
+    {
+        // smallest ubatch whose host weights the scheduler prefetches (see sched_prefetch_mode)
+        const char * GGML_SCHED_PREFETCH           = getenv("GGML_SCHED_PREFETCH");
+        const char * GGML_SCHED_PREFETCH_MIN_BATCH = getenv("GGML_SCHED_PREFETCH_MIN_BATCH");
+        // LLAMA_MOE_CACHE_SEED=0 disables the seed of the MoE cache at the end of a prompt
+        const char * LLAMA_MOE_CACHE_SEED = getenv("LLAMA_MOE_CACHE_SEED");
+        moe_cache_seed_enabled = LLAMA_MOE_CACHE_SEED == nullptr || atoi(LLAMA_MOE_CACHE_SEED) != 0;
+
+        if (GGML_SCHED_PREFETCH && atoi(GGML_SCHED_PREFETCH) == 0) {
+            prefetch_min_batch = INT64_MAX;
+        } else if (GGML_SCHED_PREFETCH_MIN_BATCH) {
+            prefetch_min_batch = std::max(1, atoi(GGML_SCHED_PREFETCH_MIN_BATCH));
+        }
+
+        const char * GGML_SCHED_PREFETCH_EXPERTS = getenv("GGML_SCHED_PREFETCH_EXPERTS");
+        prefetch_experts = GGML_SCHED_PREFETCH_EXPERTS != nullptr && atoi(GGML_SCHED_PREFETCH_EXPERTS) != 0;
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
@@ -465,6 +530,23 @@ llama_context::llama_context(
                 ggml_backend_t backend = ggml_backend_dev_init(dev_other.dev, nullptr);
                 if (backend == nullptr) {
                     throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev_other.dev)));
+                }
+                backends.emplace_back(backend);
+            }
+        }
+
+        // a draft head that borrows the target's token_embd/output reads them where the target placed them,
+        // so the target's devices need a backend here even when the draft runs on other devices
+        if (cparams.model_tgt) {
+            for (const auto & dev : cparams.model_tgt->devices) {
+                const bool have = std::any_of(backends.begin(), backends.end(),
+                        [&](const ggml_backend_ptr & b) { return ggml_backend_get_device(b.get()) == dev.dev; });
+                if (have) {
+                    continue;
+                }
+                ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+                if (backend == nullptr) {
+                    throw std::runtime_error(format("failed to initialize %s backend", ggml_backend_dev_name(dev.dev)));
                 }
                 backends.emplace_back(backend);
             }
@@ -561,7 +643,7 @@ llama_context::llama_context(
         // enabling pipeline parallelism in the scheduler increases memory usage, so it is only done when necessary
         bool pipeline_parallel =
             model.n_devices() > 1 &&
-            model.n_gpu_layers() > model.hparams.n_layer_all &&
+            model.n_gpu_layers() > model.n_layer_weights() &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
             !model.has_tensor_overrides() &&
@@ -620,6 +702,8 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    sched_slots_free();
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
@@ -762,8 +846,62 @@ void llama_context::sched_new(const sched_params & params) {
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    ggml_backend_sched_set_prefetch_callback(sched.get(), sched_prefetch_mode, this);
+    // with the MoE cache a memory measurement counts the staging (see sched_reserve), the cache sizing leaves room for it
+    if (moe_cache) {
+        ggml_backend_sched_set_prefetch_headroom(sched.get(), 0);
+    }
 
     sched_params_cur = params;
+}
+
+void llama_context::sched_select(int kind) {
+    if (kind == sched_kind) {
+        return;
+    }
+
+    {
+        auto & slot = sched_slots[sched_kind];
+        std::swap(slot.sched,              sched);
+        std::swap(slot.gf_res_prev,        gf_res_prev);
+        std::swap(slot.gf_res_prev_active, gf_res_prev_active);
+    }
+    {
+        auto & slot = sched_slots[kind];
+        std::swap(slot.sched,              sched);
+        std::swap(slot.gf_res_prev,        gf_res_prev);
+        std::swap(slot.gf_res_prev_active, gf_res_prev_active);
+    }
+    sched_kind = kind;
+
+    if (!sched) {
+        const auto & params = sched_params_cur;
+
+        LLAMA_LOG_DEBUG("%s: new scheduler for graph kind %d\n", __func__, kind);
+
+        sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+        for (auto & res : gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        gf_res_prev_active = nullptr;
+    }
+}
+
+void llama_context::sched_slots_free() {
+    sched_select(0);
+
+    for (auto & slot : sched_slots) {
+        slot.gf_res_prev_active = nullptr;
+        for (auto & res : slot.gf_res_prev) {
+            res.reset();
+        }
+        slot.sched.reset();
+    }
 }
 
 void llama_context::sched_reserve() {
@@ -776,6 +914,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+
+    sched_slots_free();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -873,6 +1013,18 @@ void llama_context::sched_reserve() {
         n_nodes_tg         = ggml_graph_n_nodes(gf);
         n_inputs_tg        = get_gf_res_reserve()->inputs.size();
         n_input_tensors_tg = this->n_input_tensors;
+
+        // Inkling 2 decodes one token of a unified multi-sequence cache dense, the tg graph above is banded
+        if (n_seqs > 1 && cparams.flash_attn && cparams.kv_unified &&
+                (model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP)) {
+            std::vector<size_t> sizes(backend_buf_exp_size.size(), 0);
+            if (!graph_reserve(1, 1, 1, mctx.get(), model.no_alloc(), model.no_alloc() ? sizes.data() : nullptr)) {
+                throw std::runtime_error("failed to allocate compute tg buffers");
+            }
+            for (size_t i = 0; i < sizes.size(); ++i) {
+                backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], sizes[i]);
+            }
+        }
     }
 
     // reserve again with pp graph to avoid ggml-alloc reallocations during inference
@@ -1042,6 +1194,14 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & slot : sched_slots) {
+            for (auto & res : slot.gf_res_prev) {
+                if (res) {
+                    res->reset();
+                }
+            }
+            slot.gf_res_prev_active = nullptr;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1132,6 +1292,13 @@ float * llama_context::get_embeddings() {
     output_reorder();
 
     return embd.data;
+}
+
+void llama_context::synchronize_sampling() {
+    if (!sampling.outputs_ready) {
+        synchronize();
+        sampling.outputs_ready = true;
+    }
 }
 
 llama_token * llama_context::get_sampled_tokens()  const{
@@ -1820,6 +1987,12 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    // the graph kinds of a draft context alternate every draft step, see sched_slots
+    const bool is_draft = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.ctx_other != nullptr;
+    if (is_draft && !graph_reuse_disable && !sched_params_cur.parallel) {
+        sched_select(((ubatch.embd || ubatch.embd_row) ? 1 : 0) | (gtype == LLM_GRAPH_TYPE_ENCODER ? 2 : 0));
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1829,11 +2002,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
+    // the routing outputs of the previous graph were read before, if needed (see moe_cache_seed_begin)
+    moe_cache_ids.clear();
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    // the copies of the experts are planned with the seed mode of the MoE cache (see sched_copy_all_experts)
+    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && moe_cache_seed_graph == moe_cache_seed) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -1856,13 +2033,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        prefetch_n_tokens = ubatch.n_tokens;
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
 
-        gf_res_prev_active = res;
+        gf_res_prev_active   = res;
+        moe_cache_seed_graph = moe_cache_seed;
     }
 
     // set the input data for the input tensors
@@ -1873,6 +2052,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    if (moe_cache) {
+        moe_cache->prepare(ubatch.n_tokens);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -2227,6 +2410,26 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    const bool sampled_ids = model.dspark_fuse && batch_inp.tokens.front().has_state;
+    const bool sampled_probs = sampled_ids && batch_inp.state[batch_inp.tokens.front().state_off + hparams.n_embd] > 0;
+    if (sampled_ids) {
+        const auto & first = batch_inp.tokens.front();
+        if (n_tokens_all != hparams.dflash_block_size || n_tokens_all > cparams.n_ubatch ||
+                n_outputs_all == 0 || n_outputs_all >= n_tokens_all || first.seq_ids.size() != 1 ||
+                (sampled_probs && (n_outputs_all + 1 > 2ULL*hparams.n_embd || n_vocab <= 1 || n_vocab > (1 << 23)))) {
+            LLAMA_LOG_ERROR("%s: invalid Inkling2 draft block size or output count\n", __func__);
+            return -1;
+        }
+        for (size_t i = 0; i < n_tokens_all; ++i) {
+            const auto & row = batch_inp.tokens[i];
+            if (row.seq_ids != first.seq_ids || row.id == LLAMA_TOKEN_NULL || row.has_embd ||
+                    row.output != (i > 0 && i <= n_outputs_all)) {
+                LLAMA_LOG_ERROR("%s: invalid Inkling2 draft block layout\n", __func__);
+                return -1;
+            }
+        }
+    }
+
     if (output_all) {
         // require that all tokens are output
         if (n_outputs_all != n_tokens_all) {
@@ -2329,7 +2532,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    if (output_reserve(n_outputs_all, sampled_ids, sampled_probs) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -2397,7 +2600,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // the MoE cache only serves batches of up to 32 tokens, the end of a prompt seeds it for the generation that follows
+        if (moe_cache) {
+            const bool large      = ubatch.n_tokens > llama_moe_cache::n_small_max;
+            const bool last_large = large && n_tokens_all - n_tokens_prev - ubatch.n_tokens <= llama_moe_cache::n_small_max;
+            moe_cache_seed_begin(ubatch, last_large, n_outputs);
+            if (large) {
+                moe_cache->count_large_ubatch();
+            }
+        }
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        if (moe_cache) {
+            moe_cache_seed_end(ubatch, res ? n_outputs : -1);
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -2553,7 +2770,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
         }
 
-        if (has_samplers) {
+        if (has_samplers || sampled_ids) {
             const auto stride = n_vocab;
 
             // async copy the sampling data from the backend to the host
@@ -2651,10 +2868,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 // output
 //
 
-uint32_t llama_context::output_reserve(int32_t n_outputs) {
+uint32_t llama_context::output_reserve(int32_t n_outputs, bool sampled_ids, bool sampled_probs) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
+    sampling.outputs_ready = false;
     const int64_t n_outputs_max = std::max<int64_t>(n_outputs, n_seq_max());
 
     const auto n_batch    = cparams.n_batch;
@@ -2662,7 +2880,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits     = !cparams.embeddings || graph_has_logits;
+    bool has_logits     = !sampled_ids && (!cparams.embeddings || graph_has_logits);
     bool has_embd       = cparams.embeddings;
     bool has_embd_nextn = cparams.embeddings_nextn;
 
@@ -2697,6 +2915,11 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     if (has_sampling) {
         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
+    }
+
+    if (sampled_ids && !has_sampling) {
+        backend_token_count = n_outputs_max;
+        backend_float_count = sampled_probs ? n_vocab*n_outputs_max : 0;
     }
 
     if (output_ids.empty()) {
@@ -2771,12 +2994,6 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.logits = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.logits.size * sizeof(float);
 
-        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
-        offset += sampling.probs.size * sizeof(float);
-
-        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
-        offset += sampling.sampled.size * sizeof(llama_token);
-
         sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
         offset += sampling.candidates.size * sizeof(llama_token);
 
@@ -2784,23 +3001,32 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         // copied from the backend for each output row.
 
         sampling.logits_count.resize(n_outputs_max);
-        sampling.probs_count.resize(n_outputs_max);
         sampling.candidates_count.resize(n_outputs_max);
 
         std::fill(sampling.logits_count.begin(),     sampling.logits_count.end(),     0);
-        std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
         std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
-
-        std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
     } else {
         sampling.logits     = {nullptr, 0};
-        sampling.probs      = {nullptr, 0};
-        sampling.sampled    = {nullptr, 0};
         sampling.candidates = {nullptr, 0};
 
         sampling.logits_count.clear();
-        sampling.probs_count.clear();
         sampling.candidates_count.clear();
+    }
+
+    if (has_sampling || sampled_probs) {
+        sampling.probs = {(float *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+        offset += sampling.probs.size * sizeof(float);
+        sampling.probs_count.assign(n_outputs_max, 0);
+    } else {
+        sampling.probs = {nullptr, 0};
+        sampling.probs_count.clear();
+    }
+    if (has_sampling || sampled_ids) {
+        sampling.sampled = {(llama_token *) (base + offset), (size_t)n_outputs_max};
+        offset += sampling.sampled.size * sizeof(llama_token);
+        std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
+    } else {
+        sampling.sampled = {nullptr, 0};
     }
 
     // set all ids as invalid (negative)
@@ -2890,17 +3116,20 @@ void llama_context::output_reorder() {
             }
 
             for (uint64_t k = 0; k < n_vocab; ++k) {
-                std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
-            }
-
-            for (uint64_t k = 0; k < n_vocab; ++k) {
                 std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
             }
 
-            std::swap(sampling.sampled.data[i0],     sampling.sampled.data[i1]);
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
-            std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+        }
+        if (sampling.probs.has_data()) {
+            for (uint64_t k = 0; k < n_vocab; ++k) {
+                std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
+            }
+            std::swap(sampling.probs_count[i0], sampling.probs_count[i1]);
+        }
+        if (sampling.sampled.has_data()) {
+            std::swap(sampling.sampled.data[i0], sampling.sampled.data[i1]);
         }
     }
 
@@ -2951,6 +3180,11 @@ uint32_t llama_context::graph_max_nodes() const {
     // models with few tensors per layer (e.g. fused QKV)
     if (cparams.kv_quantized) {
         res += 16u*model.hparams.n_layer_all;
+    }
+
+    // a multi-stream KV cache may write K and V with one SET_ROWS per stream (4 nodes each), see llama_kv_cache::cpy_k
+    if (!cparams.kv_unified && cparams.n_seq_max > 1) {
+        res += 12u*cparams.n_seq_max*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -3040,7 +3274,10 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    sched_slots_free();
+
     ggml_backend_sched_reset(sched.get());
+    moe_cache_ids.clear();
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : gf_res_prev) {
@@ -3087,6 +3324,7 @@ ggml_cgraph * llama_context::graph_reserve(
     }
 
     // initialize scheduler with the specified graph
+    prefetch_n_tokens = n_tokens;
     if (split_only) {
         if (sizes) {
             ggml_backend_sched_reserve_size(sched.get(), gf, sizes);
@@ -3184,9 +3422,58 @@ ggml_status llama_context::graph_compute(
         pause_fn(tp);
     }
 
+    if (moe_cache) {
+        moe_cache->seed_end();
+    }
+
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+ggml_backend_sched_prefetch_mode llama_context::sched_prefetch_mode(const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    // a memory measurement (e.g. --fit) without the MoE cache prices the weight copies as the graph allocator holds them: the prefetch
+    // only takes memory left after the layers (the reserve drops it when the compute buffers do not fit with it or leave no headroom),
+    // so a fit places the same layers as without the prefetch, and a run that drops it still has the memory its copies need
+    // with the MoE cache the cache takes the memory left after the layers: the measurement keeps the staging
+    if (lctx->model.no_alloc() && !lctx->moe_cache) {
+        return GGML_BACKEND_SCHED_PREFETCH_NONE;
+    }
+
+    // the slot maps of the MoE cache change between graph computations, they must go through the copy callback
+    if (lctx->moe_cache && lctx->moe_cache->is_slot_map(src)) {
+        return GGML_BACKEND_SCHED_PREFETCH_NONE;
+    }
+
+    // small ubatches are not prefetched, their copies reuse the staging arena of the prompt (if any) instead of growing the graph allocator next to it
+    if (lctx->prefetch_n_tokens < lctx->prefetch_min_batch) {
+        return GGML_BACKEND_SCHED_PREFETCH_SYNC;
+    }
+
+    // experts: the copy callback can copy them ahead only if it does not need the ids, which are computed by an earlier split
+    for (int i = 0; i < ggml_graph_n_nodes(graph); i++) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst && !lctx->sched_copy_all_experts(src, node->src[2])) {
+            return GGML_BACKEND_SCHED_PREFETCH_SYNC;
+        }
+    }
+
+    return GGML_BACKEND_SCHED_PREFETCH_ASYNC;
+}
+
+bool llama_context::sched_copy_all_experts(const ggml_tensor * src, const ggml_tensor * ids) const {
+    // by default only the routed experts are copied (see prefetch_experts)
+    if (!prefetch_experts) {
+        return false;
+    }
+    // the ubatch that seeds the MoE cache counts the experts used by the layers it caches
+    if (moe_cache_seed && moe_cache && moe_cache->get_experts(src) != nullptr) {
+        return false;
+    }
+    // nearly every expert is used, copying all of them avoids waiting for the ids
+    return ids->ne[1] >= prefetch_min_batch || ggml_nelements(ids) >= 8*src->ne[2];
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -3208,11 +3495,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
-    // Later loop passes can select different experts from the same device copy.
-    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
-        return false;
-    }
+    // Later loop passes used to read the device copy made for the first pass of a shared host weight.
+    // llama_model_shared_host_views gives every later visit its own view, so each pass gets its own copy and the experts it selects are enough.
+    // Copying all of them here instead (#32807) made the scheduler upload every expert with a blocking copy, about 15% slower prompt processing with experts in host memory.
 
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
@@ -3222,17 +3507,38 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const int64_t n_expert    = src->ne[2];
     const size_t  expert_size = src->nb[2];
 
-    if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
-        st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
-        ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
+    // the ubatch that seeds the MoE cache counts the experts used by the layers it caches
+    const bool seed = lctx->moe_cache_seed && lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr;
 
-        st.used.assign(n_expert, false);
-        for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
-            for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
-                const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+    // the scheduler passes its copy queue backend only for prefetched copies (nearly all experts used), which may run before the ids exist: copy all
+    // on the regular path the ids are known: copy only the used experts
+    const bool all = std::none_of(lctx->backends.begin(), lctx->backends.end(),
+            [backend](const ggml_backend_ptr & b) { return b.get() == backend; });
+
+    if (ids != st.ids || (int64_t) st.used.size() != n_expert || (seed && st.counts.empty()) || all != st.all) {
+        st.all = all;
+        if (all) {
+            st.used.assign(n_expert, true);
+            st.counts.clear();
+        } else {
+            // the ids are computed by an earlier split, on the backend the scheduler assigned to them
+            ggml_backend_t backend_ids = ggml_backend_sched_get_tensor_backend(lctx->sched.get(), const_cast<ggml_tensor *>(ids));
+            if (backend_ids == nullptr) {
+                backend_ids = backend;
+            }
+            st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend_ids, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
+            ggml_backend_synchronize(backend_ids);
+
+            st.used.assign(n_expert, false);
+            st.counts.assign(n_expert, 0);
+            for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+                    const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+                    GGML_ASSERT(id >= 0 && id < n_expert);
+                    st.used[id] = true;
+                    st.counts[id]++;
+                }
             }
         }
 
@@ -3240,40 +3546,94 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     // group consecutive experts and copy them together
-    for (int64_t first = 0; first < n_expert; ) {
-        if (!st.used[first]) {
-            first++;
-            continue;
-        }
-        int64_t last = first;
-        while (last + 1 < n_expert && st.used[last + 1]) {
-            last++;
-        }
+    // batched (e.g. CUDA >= 12.8): every cached run is copied from the MoE cache in one call with the uploads
+    // otherwise only long cached runs are copied from the cache (many small copies cost more than they save), before the uploads
+    // with direct I/O the uploads are read from the model files, not copied from the mapping
+    const bool batch = lctx->moe_cache && lctx->moe_cache->get_experts(src) != nullptr && !lctx->moe_cache->direct_io() &&
+        ggml_backend_tensor_copy_regions_async(backend, nullptr, 0);
 
-        // the experts in the MoE cache are copied from device memory, the others are uploaded
-        int64_t next = first;
-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
-            if (n == 0) {
-                e++;
+    auto plan = [&](bool batched) {
+        st.uploads.clear();
+        st.regions.clear();
+        for (int64_t first = 0; first < n_expert; ) {
+            if (!st.used[first]) {
+                first++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            int64_t last = first;
+            while (last + 1 < n_expert && st.used[last + 1]) {
+                last++;
             }
-            e   += n;
-            next = e;
-        }
 
-        // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = next*expert_size;
-        const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
-        }
+            // the experts in the MoE cache are copied from device memory, the others are uploaded
+            int64_t next = first;
+            for (int64_t e = first; e <= last && lctx->moe_cache; ) {
+                const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last, batched ? &st.regions : nullptr);
+                if (n <= 0) {
+                    e += n == 0 ? 1 : -n;
+                    continue;
+                }
+                if (next < e) {
+                    st.uploads.push_back({ next*expert_size, (e - next)*expert_size });
+                    if (!batched) {
+                        lctx->moe_cache->count_upload(src, e - next, (e - next)*expert_size);
+                    }
+                }
+                e   += n;
+                next = e;
+            }
 
-        first = last + 1;
+            // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
+            const size_t offset  = next*expert_size;
+            const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+            const size_t size    = (last + 1 - next)*expert_size + padding;
+            if (size > 0) {
+                st.uploads.push_back({ offset, size });
+                if (lctx->moe_cache && !batched) {
+                    lctx->moe_cache->count_upload(src, last + 1 - next, size);
+                }
+            }
+
+            first = last + 1;
+        }
+    };
+
+    bool done = false;
+    if (batch) {
+        plan(true);
+        for (const auto & [offset, size] : st.uploads) {
+            st.regions.push_back({ src, offset, dst, offset, size });
+        }
+        // fails (nothing copied) e.g. when the host weights are not pinned
+        if (ggml_backend_tensor_copy_regions_async(backend, st.regions.data(), st.regions.size())) {
+            lctx->moe_cache->count_batch(src, st.regions);
+            done = true;
+        }
+    }
+    if (!done) {
+        plan(false);
+        for (const auto & [offset, size] : st.uploads) {
+            if (!(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
+        }
+    }
+
+    // st.used: the experts staged in dst, the only ones a seed may copy into the cache
+    if (seed && !st.counts.empty()) {
+        lctx->moe_cache->seed(backend, src, dst, st.counts, st.used);
+    } else if (lctx->moe_cache_seed_prev && lctx->moe_cache->get_experts(src) != nullptr) {
+        // all experts copied (prefetched): use the routing of an earlier ubatch; else the ids of this ubatch were read and only its routed experts staged
+        const std::vector<int32_t> * counts = st.all ? lctx->moe_cache->get_seed_counts(src) : &st.counts;
+        if (counts != nullptr && !counts->empty()) {
+            lctx->moe_cache->seed(backend, src, dst, *counts, st.used);
+        }
+    }
+
+    // the routing of a large ubatch is kept for a later seed, once per layer (the expert tensors of a layer share their ids)
+    if (lctx->moe_cache_record && (ids->flags & GGML_TENSOR_FLAG_OUTPUT) && lctx->moe_cache->get_experts(src) != nullptr &&
+            std::none_of(lctx->moe_cache_ids.begin(), lctx->moe_cache_ids.end(), [&](const auto & r) { return r.second == ids; })) {
+        lctx->moe_cache_ids.emplace_back(src, ids);
     }
 
     if (lctx->moe_cache) {
@@ -3281,6 +3641,81 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
 
     return true;
+}
+
+void llama_context::moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub) {
+    const bool large = ubatch.n_tokens > llama_moe_cache::n_small_max;
+    if (!moe_cache_seed_enabled) {
+        return;
+    }
+
+    // the stored routing is used only while the prompt continues: same single sequence at the next position
+    const bool cont = ubatch.n_seqs_unq == 1 && ubatch.seq_id_unq[0] == moe_cache_seq && ubatch.pos[0] == moe_cache_pos_next;
+    if (!cont) {
+        moe_cache->clear_seed_counts();
+    }
+
+    // a ubatch below the prefetch threshold, or any ubatch without GGML_SCHED_PREFETCH_EXPERTS, copies only its routed experts, so it seeds
+    // from its own ids (a stored routing could name unstaged experts)
+    const bool prefetch = prefetch_experts && ubatch.n_tokens >= prefetch_min_batch;
+
+    // read the routing outputs of the previous large ubatch before this graph replaces them, unless this ubatch records newer ones without seeding
+    if (cont && !moe_cache_ids.empty() && n_outputs_ub == 0 && (!large || (last_large && prefetch))) {
+        ggml_backend_sched_synchronize(sched.get());
+        std::vector<int32_t> ids_data;
+        std::vector<int32_t> counts;
+        for (const auto & [w, ids] : moe_cache_ids) {
+            GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->buffer != nullptr);
+            ids_data.resize(ggml_nelements(ids));
+            ggml_backend_tensor_get(ids, ids_data.data(), 0, ggml_nbytes(ids));
+            counts.assign(w->ne[2], 0);
+            for (const int32_t id : ids_data) {
+                GGML_ASSERT(id >= 0 && id < w->ne[2]);
+                counts[id]++;
+            }
+            moe_cache->set_seed_counts(w, counts);
+        }
+    }
+    moe_cache_ids.clear();
+
+    // the last large ubatch of the batch seeds the cache even without outputs: a caller may run the last prompt tokens as a separate small batch (e.g. server checkpoints)
+    // with outputs or without an earlier routing it reads its own ids first; otherwise it seeds from the previous large ubatch, so its copies do not wait for its ids
+    moe_cache_record    = large && prefetch_experts && prefetch_min_batch != INT64_MAX;
+    moe_cache_seed      = false;
+    moe_cache_seed_prev = false;
+    if (last_large) {
+        if (n_outputs_ub == 0 && prefetch && moe_cache->has_seed_counts()) {
+            moe_cache_seed_prev = true;
+        } else {
+            moe_cache_seed = true;
+        }
+    }
+}
+
+void llama_context::moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_outputs_ub) {
+    if (moe_cache->seed_check() && (moe_cache_seed || moe_cache_seed_prev)) {
+        ggml_backend_sched_synchronize(sched.get());
+        moe_cache->seed_verify();
+    }
+
+    moe_cache_seed      = false;
+    moe_cache_seed_prev = false;
+    moe_cache_record    = false;
+
+    // the prompt ends at a ubatch with outputs (or a failed one), the next one may belong to another prompt
+    if (n_outputs_ub != 0 || ubatch.n_seqs_unq != 1) {
+        moe_cache_seq      = -1;
+        moe_cache_pos_next = -1;
+        moe_cache_ids.clear();
+        moe_cache->clear_seed_counts();
+        return;
+    }
+    llama_pos pos_max = ubatch.pos[0];
+    for (uint32_t i = 1; i < ubatch.n_tokens; ++i) {
+        pos_max = std::max(pos_max, ubatch.pos[i]);
+    }
+    moe_cache_seq      = ubatch.seq_id_unq[0];
+    moe_cache_pos_next = pos_max + 1;
 }
 
 llm_graph_cb llama_context::graph_get_cb() const {
@@ -3294,7 +3729,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
-        const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
+        const bool full_offload = model.n_gpu_layers() > model.n_layer_weights();
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
                 const auto & dev_layer = model.dev_layer(il);
@@ -4210,6 +4645,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & slot : sched_slots) {
+                if (slot.sched) {
+                    ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+                }
+            }
         }
     }
     return ret;
@@ -4367,6 +4807,7 @@ void llama_context::opt_epoch_iter(
             gf_res_prev_active = nullptr;
             res->reset();
 
+            moe_cache_ids.clear();
             auto * gf = model.build_graph(gparams);
 
             struct ggml_context * ctx_compute_opt;
@@ -4394,6 +4835,10 @@ void llama_context::opt_epoch_iter(
                     GGML_ASSERT(labels_sparse[ilabel] < labels->ne[0]);
                     ggml_backend_tensor_set(labels, &onef, (pos_ubatch*labels->ne[0] + labels_sparse[ilabel])*sizeof(float), sizeof(float));
                 }
+            }
+            // like process_ubatch: the device lookups of small ubatches need the slot map state on the device
+            if (moe_cache) {
+                moe_cache->prepare(ubatch.n_tokens);
             }
             copy_experts.reset();
             ggml_opt_eval(opt_ctx, result);
@@ -4541,6 +4986,13 @@ llama_context * llama_init_from_model(
 
     if ((model->hparams.is_mla() || model->arch == LLM_ARCH_DEEPSEEK4 || model->arch == LLM_ARCH_DEEPSEEK41) && params.type_k != params.type_v) {
         LLAMA_LOG_ERROR("%s: model does not support different K (%s) and V (%s) cache types\n", __func__, ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+        return nullptr;
+    }
+
+    // quantized V forces the dense path, which transposes V - invalid for a block-quantized tensor
+    if (model->arch == LLM_ARCH_INKLING && ggml_is_quantized(params.type_v)) {
+        LLAMA_LOG_ERROR("%s: model does not support a quantized V cache (%s)\n",
+            __func__, ggml_type_name(params.type_v));
         return nullptr;
     }
 
@@ -4838,43 +5290,43 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return ctx->get_sampled_token_ith(i);
 }
 
 float * llama_get_sampled_probs_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return ctx->get_sampled_probs_ith(i);
 }
 
 float * llama_get_sampled_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return ctx->get_sampled_logits_ith(i);
 }
 
 llama_token * llama_get_sampled_candidates_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return const_cast<llama_token *>(ctx->get_sampled_candidates_ith(i));
 }
 
 uint32_t llama_get_sampled_candidates_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return static_cast<uint32_t>(ctx->get_sampled_candidates_count(i));
 }
 
 uint32_t llama_get_sampled_logits_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return static_cast<uint32_t>(ctx->get_sampled_logits_count(i));
 }
 
 uint32_t llama_get_sampled_probs_count_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    ctx->synchronize_sampling();
 
     return static_cast<uint32_t>(ctx->get_sampled_probs_count(i));
 }
@@ -5233,4 +5685,8 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_sched_reserve(struct llama_context * ctx) {
+    ctx->sched_reserve();
 }

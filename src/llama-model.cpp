@@ -40,6 +40,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -170,6 +171,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_gemma4(params);
         case LLM_ARCH_GEMMA4_ASSISTANT:
             return new llama_model_gemma4_assistant(params);
+        case LLM_ARCH_DIFFUSION_GEMMA:
+            return new llama_model_diffusion_gemma(params);
         case LLM_ARCH_GEMMA_EMBEDDING:
             return new llama_model_gemma_embedding(params);
         case LLM_ARCH_GEMMA_EMBEDDING2:
@@ -406,6 +409,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_step35(params);
         case LLM_ARCH_SPARK2_5:
             return new llama_model_spark2_5(params);
+        case LLM_ARCH_INKLING:
+            return new llama_model_inkling(params);
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
@@ -435,6 +440,11 @@ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_para
     llm_arch arch = ml.get_arch();
     if (arch == LLM_ARCH_UNKNOWN) {
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
+    }
+
+    // the earlier looped Inkling 2 layout is stored as inkling2 with one block per visit, load it as inkling2_loop
+    if (arch == LLM_ARCH_INKLING2 && gguf_find_key(ml.metadata, ml.llm_kv(LLM_KV_NUM_LOOPS).c_str()) >= 0) {
+        arch = LLM_ARCH_INKLING2_LOOP;
     }
 
     return llama_model_create(arch, params);
@@ -1476,6 +1486,10 @@ struct llama_model::impl {
 
     uint64_t n_elements = 0;
 
+    // see llama_model_host_fixed_weights
+    size_t host_bytes_input = 0;
+    size_t host_bytes_lazy  = 0;
+
     size_t n_bytes = 0;
 
     std::string desc_str;
@@ -1497,6 +1511,11 @@ struct llama_model::impl {
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
+
+    std::vector<ggml_backend_buffer_ptr> adopted_bufs;
+
+    // views of host weights shared between layers, for the later layers (see llama_model_shared_host_views)
+    ggml_context_ptr ctx_shared_views;
 
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
@@ -1844,6 +1863,101 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+// Looped layers share weights: later users of a shared host weight get a view of it.
+// The scheduler keys the device copy of an offloaded host weight by tensor, so one tensor for all visits makes later visits read a stale copy and keeps all copies alive.
+// A view per visit gets its own short-lived copy.
+// Views keep the name (for LoRA lookup) and the buffer (for op placement).
+// Per-tensor state (Hadamard rotations, precision, weight scales) is copied to the views, and a view's scale is the view of the scale in the same layer.
+static void llama_model_shared_host_views(std::vector<llama_layer> & layers, ggml_context_ptr & ctx_views,
+        llama_hadamard_rotations & rot, llama_prec_policy & prec_policy,
+        llama_weight_scales & w_scales) {
+    static_assert(sizeof(llama_layer) % sizeof(ggml_tensor *) == 0, "llama_layer must hold only tensor pointers");
+    constexpr size_t n_ptr = sizeof(llama_layer) / sizeof(ggml_tensor *);
+
+    std::unordered_set<const ggml_tensor *> seen;
+    std::vector<ggml_tensor **> later;
+    for (auto & layer : layers) {
+        ggml_tensor ** w = reinterpret_cast<ggml_tensor **>(&layer);
+        for (size_t k = 0; k < n_ptr; ++k) {
+            if (w[k] != nullptr && !seen.insert(w[k]).second && w[k]->buffer != nullptr && ggml_backend_buffer_is_host(w[k]->buffer)) {
+                later.push_back(&w[k]);
+            }
+        }
+    }
+    if (later.empty()) {
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 3 * later.size() * ggml_tensor_overhead(), // each view, and the views of its weight and input scales
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ctx_views.reset(ggml_init(params));
+    if (!ctx_views) {
+        throw std::runtime_error("failed to create the context for the shared weight views");
+    }
+
+    // copy the entry of w, if any, to its view (by value: inserting may rehash)
+    auto copy_state = [](auto & map, const ggml_tensor * w, const ggml_tensor * view) {
+        const auto it = map.find(w);
+        if (it != map.end()) {
+            auto value = it->second;
+            map.emplace(view, std::move(value));
+        }
+    };
+
+    // the views of each layer, by the weight they view
+    std::vector<std::unordered_map<const ggml_tensor *, ggml_tensor *>> layer_views(layers.size());
+    ggml_tensor ** const w0 = reinterpret_cast<ggml_tensor **>(layers.data());
+
+    auto make_view = [&](ggml_tensor * w) {
+        ggml_tensor * view = ggml_view_tensor(ctx_views.get(), w);
+        ggml_set_name(view, w->name);
+        if (w->data != nullptr) {
+            if (ggml_backend_view_init(view) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error(format("failed to create a view of %s", w->name));
+            }
+        } else {
+            // memory-fit pass: the weights have a dummy buffer and no data
+            view->buffer = w->buffer;
+        }
+        return view;
+    };
+
+    for (ggml_tensor ** pw : later) {
+        ggml_tensor * w    = *pw;
+        ggml_tensor * view = make_view(w);
+        copy_state(rot,                   w, view);
+        copy_state(prec_policy.prec_src1, w, view);
+        copy_state(prec_policy.prec_acc,  w, view);
+        layer_views[(pw - w0) / n_ptr].emplace(w, view);
+        *pw = view;
+    }
+
+    // the scales are not layer tensors: a host scale gets a view per layer too, so each visit gets its own copy of it
+    for (const auto & views : layer_views) {
+        std::unordered_map<const ggml_tensor *, ggml_tensor *> scale_views;
+        for (const auto & [w, view] : views) {
+            for (auto * map : { &w_scales.scale, &w_scales.input_scale }) {
+                const auto it = map->find(w);
+                if (it == map->end()) {
+                    continue;
+                }
+                ggml_tensor * scale = it->second;
+                if (scale->buffer != nullptr && ggml_backend_buffer_is_host(scale->buffer)) {
+                    ggml_tensor *& sv = scale_views[scale];
+                    if (sv == nullptr) {
+                        sv = make_view(scale);
+                    }
+                    scale = sv;
+                }
+                map->emplace(view, scale);
+            }
+        }
+    }
+}
+
 void llama_model_base::load_prec_policy(llama_model_loader & ml) {
     // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/inference/model.py#L565
     if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS || hparams.expert_router_f32) {
@@ -1957,15 +2071,26 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // n_gpu_layers and the splits count the layers that hold weights, a layer that shares them goes with their owner
+    std::vector<int> layer_rank(n_layer_all + 1);
+    int n_layer_weights = 0;
+    for (int il = 0; il < n_layer_all; ++il) {
+        const int iw = layer_weights(il);
+        GGML_ASSERT(iw >= 0 && iw <= il);
+        layer_rank[il] = iw == il ? n_layer_weights++ : layer_rank[iw];
+    }
+    layer_rank[n_layer_all] = n_layer_weights;
+
+    const int i_gpu_start = std::max(n_layer_weights + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_weights + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
-        if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+        const int  ir     = layer_rank[il];
+        if (ir < i_gpu_start || (ir - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(ir - i_gpu_start)/act_gpu_layers) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
@@ -2030,6 +2155,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     for (auto & [_, ctx_ptr] : ml.ctx_map) {
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             tensors_by_name.emplace_back(ggml_get_name(cur), cur);
+        }
+    }
+
+    // weights whose file has no weight scale, by name (a tied embedding can be two tensors of one name, they share
+    // the scale), with the buffer type of the matmul weight
+    std::map<std::string, std::pair<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>>> default_scale_weights;
+    for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
+        for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+            if (!ml.default_scale_weights.count(ggml_get_name(cur))) {
+                continue;
+            }
+            auto & [buft, ws] = default_scale_weights[ggml_get_name(cur)];
+            if (buft == nullptr) {
+                const auto it = ml.matmul_weight_bufts.find(ggml_get_name(cur));
+                buft = it != ml.matmul_weight_bufts.end() ? it->second : ctx_key.buft;
+            }
+            ws.push_back(cur);
         }
     }
 
@@ -2143,8 +2285,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
 
+    load_tensors_default_scales(default_scale_weights, ml.no_alloc);
+
     if (llama_supports_gpu_offload()) {
-        const int n_gpu = std::min(n_gpu_layers, n_layer_all);
+        const int n_gpu = std::min(n_gpu_layers, n_layer_weights);
 
         int n_repeating = n_gpu;
         if (n_repeating > 0) {
@@ -2153,11 +2297,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
         LLAMA_LOG_INFO("%s: offloading %d repeating layers to GPU\n", __func__, n_repeating);
 
-        const int max_backend_supported_layers = n_layer_all + 1;
-        const int max_offloadable_layers       = n_layer_all + 1;
+        const int max_backend_supported_layers = n_layer_weights + 1;
+        const int max_offloadable_layers       = n_layer_weights + 1;
 
         LLAMA_LOG_INFO("%s: offloaded %d/%d layers to GPU\n", __func__, std::min(n_gpu_layers, max_offloadable_layers), max_backend_supported_layers);
     }
+
+    pimpl->host_bytes_input = ml.host_bytes_input;
+    pimpl->host_bytes_lazy  = ml.host_bytes_lazy;
 
     // print memory requirements per buffer type
     for (auto & [_, bufs] : pimpl->ctxs_bufs) {
@@ -2168,6 +2315,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (ml.no_alloc) {
+        llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
         return true;
     }
 
@@ -2198,6 +2346,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    llama_model_shared_host_views(layers, pimpl->ctx_shared_views, hdmd.rot, prec_policy, w_scales);
 
     return true;
 }
@@ -2371,6 +2521,74 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         hdmd.weight_blocks.emplace("token_embd.weight", it->second);
     } else if (hdmd.inverse_blocks.count("token_embd.weight") && !ml.get_weight("output.weight")) {
         throw std::runtime_error("a tied Hadamard output requires version 2 and tied_output=true");
+    }
+}
+
+// a file converted before the weight scale was required has no ".scale" for these weights: each gets a scalar F32 scale
+// of 1.0 in w_scales, so the matmul computes what it computed for such files before, and a re-saved model carries it
+void llama_model_base::load_tensors_default_scales(
+        const std::map<std::string, std::pair<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>>> & weights, bool no_alloc) {
+    // the scale goes where the weight is, as a scale from the file does (CPU extra buffer types only hold their weights)
+    std::map<ggml_backend_buffer_type_t, std::vector<std::pair<std::string, const std::vector<ggml_tensor *> *>>> by_buft;
+    for (const auto & [name, entry] : weights) {
+        ggml_backend_buffer_type_t buft = entry.first;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU && !ggml_backend_buft_is_host(buft)) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+        by_buft[buft].emplace_back(name, &entry.second);
+    }
+
+    const float one = 1.0f;
+    for (const auto & [buft, named] : by_buft) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*named.size(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create the default weight scale context");
+        }
+
+        std::vector<ggml_tensor *> scales;
+        scales.reserve(named.size());
+        for (const auto & [name, ws] : named) {
+            std::string scale_name = name;
+            if (scale_name.size() > 7 && scale_name.compare(scale_name.size() - 7, 7, ".weight") == 0) {
+                scale_name.resize(scale_name.size() - 7);
+            }
+            ggml_tensor * s = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+            ggml_set_name(s, (scale_name + ".scale").c_str());
+            scales.push_back(s);
+        }
+
+        ggml_backend_buffer_ptr buffer;
+        if (no_alloc) {
+            buffer.reset(ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0)); // dummy buffer, as for the weights
+            for (ggml_tensor * s : scales) {
+                s->buffer = buffer.get();
+            }
+        } else {
+            buffer.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+        }
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate %s buffer for the default weight scales", ggml_backend_buft_name(buft)));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        for (size_t i = 0; i < named.size(); ++i) {
+            if (!no_alloc) {
+                ggml_backend_tensor_set(scales[i], &one, 0, sizeof(one));
+            }
+            for (ggml_tensor * w : *named[i].second) {
+                w_scales.scale.emplace(w, scales[i]);
+            }
+        }
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
     }
 }
 
@@ -2633,7 +2851,15 @@ const float * llama_model::tensor_split() const {
 
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
-    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+    return params.n_gpu_layers >= 0 ? params.n_gpu_layers : n_layer_weights() + 1;
+}
+
+uint32_t llama_model::n_layer_weights() const {
+    uint32_t n = 0;
+    for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+        n += layer_weights(il) == (int32_t) il;
+    }
+    return n;
 }
 
 llama_split_mode llama_model::split_mode() const {
@@ -2668,7 +2894,15 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
             }
         }
     }
+    for (const auto & buf : pimpl->adopted_bufs) {
+        ret[ggml_backend_buffer_get_type(buf.get())] += ggml_backend_buffer_get_size(buf.get());
+    }
     return ret;
+}
+
+void llama_model::host_fixed_weights(size_t & input, size_t & lazy) const {
+    input = pimpl->host_bytes_input;
+    lazy  = pimpl->host_bytes_lazy;
 }
 
 void llama_model::pin_mapped_weights(ggml_backend_reg_t reg, const std::vector<const ggml_tensor *> & weights) const {
@@ -2978,6 +3212,12 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
 }
 
+void llama_model::adopt_buffer(ggml_backend_buffer_ptr buf) const {
+    if (buf) {
+        pimpl->adopted_bufs.push_back(std::move(buf));
+    }
+}
+
 ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
@@ -3160,6 +3400,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
         case LLM_ARCH_LLADA:
         case LLM_ARCH_LLADA_MOE:
         case LLM_ARCH_RND1:
+        case LLM_ARCH_DIFFUSION_GEMMA:
         case LLM_ARCH_CLEF:
         case LLM_ARCH_CLEF_OMNI:
         case LLM_ARCH_KOKORO:
@@ -3547,6 +3788,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else if (arch == LLM_ARCH_FALCON_H1 || arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_ZAYA1) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
+                    } else if (arch == LLM_ARCH_INKLING) {
+                        // all layers have both an attention KV cache and a recurrent (conv) state
+                        filter_attn = [&](uint32_t) { return true; };
+                        filter_recr = [&](uint32_t) { return true; };
                     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
                         filter_attn = [&](uint32_t il) {
                             return !hparams.is_recr(il) && hparams.n_ff(il) == 0;
@@ -3575,7 +3820,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {
-                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                // an MTP block with no QSA layer (nextn compress ratio 0) never touches the indexer cache
+                                static const bool idx_dense = getenv("LLAMA_MTP_IDX_DENSE") != nullptr && atoi(getenv("LLAMA_MTP_IDX_DENSE")) != 0;
+                                bool mtp_qsa = false;
+                                for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all && il < LLAMA_MAX_LAYERS; ++il) {
+                                    mtp_qsa = mtp_qsa || hparams.dsv4_compress_ratios[il] > 0;
+                                }
+                                if (mtp_qsa || idx_dense) {
+                                    filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                                } else {
+                                    filter_idx = nullptr;
+                                }
                             }
                         }
                     }
@@ -3830,6 +4085,10 @@ int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
 }
 
+int32_t llama_model_n_layer_weights(const llama_model * model) {
+    return model->n_layer_weights() - model->hparams.n_layer_nextn;
+}
+
 int32_t llama_model_n_layer_nextn(const llama_model * model) {
     return model->hparams.n_layer_nextn;
 }
@@ -3838,6 +4097,10 @@ llama_dflash_variant llama_model_dflash_variant(const llama_model * model) {
     const auto * dflash = dynamic_cast<const llama_model_dflash *>(model);
     if (dflash == nullptr) {
         return LLAMA_DFLASH_VARIANT_NONE;
+    }
+
+    if (model->hparams.dspark_context_rank) {
+        return LLAMA_DFLASH_VARIANT_DSPARK_INKLING2;
     }
 
     switch (dflash->variant) {
@@ -3919,6 +4182,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_INKLING:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_STARCODER:
@@ -4029,6 +4293,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_GEMMA4:
         case LLM_ARCH_MAION_CODER:
         case LLM_ARCH_GEMMA4_ASSISTANT:
+        case LLM_ARCH_DIFFUSION_GEMMA:
         case LLM_ARCH_GEMMA_EMBEDDING:
         case LLM_ARCH_GEMMA_EMBEDDING2:
         case LLM_ARCH_STARCODER2:
@@ -4268,6 +4533,18 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
+void llama_model_host_fixed_weights(const struct llama_model * model, size_t * input, size_t * lazy) {
+    size_t i = 0;
+    size_t l = 0;
+    model->host_fixed_weights(i, l);
+    if (input != nullptr) {
+        *input = i;
+    }
+    if (lazy != nullptr) {
+        *lazy = l;
+    }
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {

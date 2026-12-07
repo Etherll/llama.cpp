@@ -1,9 +1,13 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
+#include "depth-mix.cuh"
+#include "conv-chain.cuh"
 #include "dsv4-hc.cuh"
+#include "elem-fuse.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
+#include "hc-mix.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
@@ -1976,7 +1980,23 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
 
+    if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     ggml_tensor * node = cgraph->nodes[i];
+
+    // depth mix after an RMS_NORM: CONCAT, CONCAT, [REPEAT,] MUL_MAT, SOFT_MAX, [MUL_MAT]
+    {
+        static const bool depth_mix_disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_DEPTH_MIX_FUSION"); return env != nullptr && atoi(env) != 0; }();
+        const int n_fused = depth_mix_disabled ? 0 : ggml_cuda_try_fuse_depth_mix(cuda_ctx, cgraph, i,
+            [](const ggml_cgraph * g, int idx, int cnt, const int * outs, int n_outs) {
+                return ggml_cuda_check_fusion_memory_ranges(g, idx, cnt, outs, n_outs);
+            });
+        if (n_fused > 0) {
+            return n_fused;
+        }
+    }
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
@@ -2013,6 +2033,59 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // y = c -/+ tanh(a)*b: UNARY(TANH), MUL, SUB/ADD
+    if (node->op == GGML_OP_UNARY) {
+        static const bool tanh_mul_disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_TANH_MUL_ADDSUB_FUSION"); return env != nullptr && atoi(env) != 0; }();
+        ggml_cuda_tanh_mul_addsub_match match;
+        // the elementwise kernel may run in place: the matcher checks the overlaps
+        const int n = tanh_mul_disabled ? 0 : ggml_cuda_match_tanh_mul_addsub(cgraph, i, match);
+        if (n > 0) {
+            ggml_cuda_op_tanh_mul_addsub(*cuda_ctx, match);
+            return n - 1;
+        }
+    }
+
+    // normalized router weights: SUM_ROWS, SCALE/CLAMP, DIV[, RESHAPE, SCALE]
+    if (node->op == GGML_OP_SUM_ROWS) {
+        static const bool row_norm_div_disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_ROW_NORM_DIV_FUSION"); return env != nullptr && atoi(env) != 0; }();
+        ggml_cuda_row_norm_div_match match;
+        const int n = row_norm_div_disabled ? 0 : ggml_cuda_match_row_norm_div(cgraph, i, match);
+        if (n > 0) {
+            ggml_cuda_op_row_norm_div(*cuda_ctx, match);
+            return n - 1;
+        }
+    }
+
+    // ADD, [RESHAPE,] RMS_NORM of the sum: one kernel writes the sum and the norm
+    // bit-identical to the separate ADD + RMS_NORM only where measured: NVIDIA cc >= 10.0 (B200, RTX PRO 6000); it is
+    // 1 ulp off on T4, L4, A100 and HIP, so it stays off there
+    if (node->op == GGML_OP_ADD && i + 1 < cgraph->n_nodes &&
+            GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+            ggml_cuda_info().devices[cuda_ctx->device].cc >= 1000) {
+        static const bool add_rms_norm_disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_ADD_RMS_NORM_FUSION"); return env != nullptr && atoi(env) != 0; }();
+        const bool has_reshape = cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE;
+        const int  n           = has_reshape ? 3 : 2;
+        if (!add_rms_norm_disabled && i + n - 1 < cgraph->n_nodes) {
+            ggml_tensor * rms  = cgraph->nodes[i + n - 1];
+            ggml_tensor * next = i + n < cgraph->n_nodes ? cgraph->nodes[i + n] : nullptr;
+            const ggml_op ops[3] = { GGML_OP_ADD, has_reshape ? GGML_OP_RESHAPE : GGML_OP_RMS_NORM, GGML_OP_RMS_NORM };
+            const int outputs[2] = { i, i + n - 1 };
+            // a following MUL or SCALE of the norm is fused with it by the RMS_NORM fusions instead
+            const bool norm_fused_later = next && (next->op == GGML_OP_MUL || next->op == GGML_OP_SCALE) &&
+                (next->src[0] == rms || next->src[1] == rms);
+            if (rms->op == GGML_OP_RMS_NORM && !norm_fused_later &&
+                rms->src[0] == (has_reshape ? cgraph->nodes[i + 1] : node) && (!has_reshape || cgraph->nodes[i + 1]->src[0] == node) &&
+                ggml_can_fuse_subgraph(cgraph, i, n, ops, outputs, 2) && ggml_cuda_add_rms_norm_supported(node, rms) &&
+                // the sum may be written over a or b; each thread reads a and b only at the elements it writes
+                ggml_cuda_elem_overlap_ok(node, node->src[0]) && ggml_cuda_elem_overlap_ok(node, node->src[1]) &&
+                ggml_cuda_elem_overlap_ok(rms, node->src[0]) && ggml_cuda_elem_overlap_ok(rms, node->src[1]) &&
+                ggml_cuda_elem_overlap_ok(rms, node) && rms->data != node->data) {
+                ggml_cuda_op_add_rms_norm_fused(*cuda_ctx, node, rms);
+                return n - 1;
+            }
+        }
+    }
+
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
@@ -2038,6 +2111,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 #endif
             ggml_cuda_op_ssm_scan_fused_cache(*cuda_ctx, node, fused_state_cpy);
             return nodes_to_skip;
+        }
+    }
+
+    if (node->op == GGML_OP_CONCAT) {
+        static const bool conv_chain_disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_SHORT_CONV_FUSION"); return env != nullptr && atoi(env) != 0; }();
+        const int n_fused = conv_chain_disabled ? 0 : ggml_cuda_try_fuse_conv_chain(*cuda_ctx, cgraph, i);
+        if (n_fused > 0) {
+            return n_fused;
         }
     }
 
@@ -2540,6 +2621,41 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    // the fused mul_mat_vec_f + ADD reads all of src1 while writing rows: the ADD output must not reuse src1 (GGML_CUDA_MMVF_ADD_ALIAS=1: old placement)
+    static const bool mmvf_add_alias = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_ADD_ALIAS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    for (int i = 0; !mmvf_add_alias && i + 1 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm  = cgraph->nodes[i];
+        ggml_tensor * add = cgraph->nodes[i + 1];
+        if ((mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) || mm->src[0] == nullptr || mm->src[1] == nullptr ||
+                mm->type != GGML_TYPE_F32) {
+            continue;
+        }
+        const ggml_type t0 = mm->src[0]->type;
+        const ggml_type t1 = mm->src[1]->type;
+        // no column-count check: batch-dependent deps change the node count and force a realloc on every pp/tg switch
+        if ((t0 != GGML_TYPE_F32 && t0 != GGML_TYPE_F16 && t0 != GGML_TYPE_BF16 && t0 != GGML_TYPE_F8_E4M3) ||
+                (t1 != GGML_TYPE_F32 && t1 != GGML_TYPE_BF16)) {
+            continue;
+        }
+        ggml_tensor * bias = nullptr;
+        if (mm->op == GGML_OP_MUL_MAT && add->op == GGML_OP_ADD) {
+            bias = add->src[0] == mm ? add->src[1] : add->src[1] == mm ? add->src[0] : nullptr;
+        } else if (mm->op == GGML_OP_MUL_MAT_ID && add->op == GGML_OP_ADD_ID && add->src[0] == mm) {
+            bias = add->src[1];
+        }
+        if (bias == nullptr) {
+            continue;
+        }
+        params->add_alloc_dep(params->user_data, mm->src[1], add);
+        params->add_alloc_dep(params->user_data, bias, add);
+        if (mm->op == GGML_OP_MUL_MAT_ID) {
+            params->add_alloc_dep(params->user_data, mm->src[2], add);
+        }
+    }
+
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {

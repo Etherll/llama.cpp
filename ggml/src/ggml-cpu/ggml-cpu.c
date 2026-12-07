@@ -386,6 +386,24 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_IQ1_XS] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_iq1_xs_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ1_XXS] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_iq1_xxs_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_IQ1_XXXS] = {
+        .from_float               = NULL,
+        .vec_dot                  = ggml_vec_dot_iq1_xxxs_q8_K,
+        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_IQ4_NL] = {
         .from_float               = quantize_row_iq4_nl,
         .vec_dot                  = ggml_vec_dot_iq4_nl_q8_0,
@@ -1572,6 +1590,9 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+// GGML_CPU_MMID_MULTI=0 turns the multi-row path off; read once in ggml_cpu_init()
+static bool ggml_cpu_mmid_multi = true;
+
 static void ggml_compute_forward_mul_mat_id_one_chunk(
     struct ggml_tensor * dst,
     const struct ggml_tensor * src0,
@@ -1586,7 +1607,8 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const struct mmid_row_mapping * matrix_rows,
     const size_t row_size,
     const bool src1_cont,
-    const void * wdata) {
+    const void * wdata,
+    const bool use_ref) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1599,6 +1621,39 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     const int64_t blck_1 = 16;
 
     float tmp[16];
+
+    GGML_UNUSED(use_ref);
+
+#if defined(__AVX2__)
+    // decode each weight row once for up to 8 rows of this expert, bit-identical to the loop below; use_ref takes the loop
+    const ggml_vec_dot_multi_t vdm = ggml_cpu_mmid_multi && !use_ref && ir1_end - ir1_start >= 2 ? ggml_cpu_vec_dot_multi(type) : NULL;
+    if (vdm != NULL) {
+        for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += 8) {
+            const int nc = (int) MIN(8, ir1_end - iir1);
+            const void * cols[8];
+            float      * dsts[8];
+            for (int c = 0; c < nc; ++c) {
+                const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, iir1 + c);
+                const int     id  = row_mapping.i1;
+                const int64_t i11 = id % ne11;
+                const int64_t i12 = row_mapping.i2;
+                cols[c] = (const char *) wdata +
+                    (src1_cont || src1->type != vec_dot_type
+                    ? (i11      + i12*ne11)*row_size
+                    : (i11*nb11 + i12*nb12));
+                dsts[c] = (float *) ((char *) dst->data + ((int64_t) id*nb1 + i12*nb2));
+            }
+            for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                float r[8];
+                vdm((int) ne00, r, src0_cur + ir0*nb01, cols, nc);
+                for (int c = 0; c < nc; ++c) {
+                    dsts[c][ir0] = r[c];
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
         for (int64_t iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
@@ -1874,7 +1929,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
+                src0_cur, matrix_rows, row_size, src1_cont, wdata, params->use_ref
             );
 
             if (nth >= nchunk0 * nchunk1) {
@@ -2181,6 +2236,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_sleep(params, tensor);
             } break;
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
             {
                 ggml_compute_forward_flash_attn_ext(params, tensor);
             } break;
@@ -2323,6 +2379,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 // nop
             } break;
+        case GGML_OP_MOE_CACHE_LOOKUP:
+            {
+                GGML_ABORT("%s: not supported by the CPU backend", ggml_op_name(tensor->op));
+            }
         case GGML_OP_COUNT:
             {
                 GGML_ABORT("fatal error");
@@ -2417,6 +2477,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT:
+            {
+                // as for GET_ROWS: waking threads costs more than a small copy (e.g. DSpark anchor ids per draft step)
+                n_tasks = ggml_nelements(node) >= 4096 ? n_threads : 1;
+            } break;
         case GGML_OP_ADD:
         case GGML_OP_ADD_ID:
         case GGML_OP_ACC:
@@ -2582,6 +2646,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
         case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_FLASH_ATTN_EXT_BANDED:
         case GGML_OP_FLASH_ATTN_BACK:
         case GGML_OP_SSM_CONV:
         case GGML_OP_SSM_SCAN:
@@ -3015,7 +3080,8 @@ struct ggml_cplan ggml_graph_plan(
                             // conversion between F32 and I32
                             (node->src[0]->type == GGML_TYPE_F32 && node->src[1] && node->src[1]->type == GGML_TYPE_I32) ||
                             (node->src[0]->type == GGML_TYPE_I32 && node->src[1] && node->src[1]->type == GGML_TYPE_F32)) {
-                            cur = ggml_type_size(GGML_TYPE_F32) * node->ne[0] * n_tasks;
+                            // all graph threads run the copy, even when a small copy plans one task
+                            cur = ggml_type_size(GGML_TYPE_F32) * node->ne[0] * n_threads;
                         }
                     } break;
                 case GGML_OP_ADD:
@@ -3141,6 +3207,7 @@ struct ggml_cplan ggml_graph_plan(
                         cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT:
+                case GGML_OP_FLASH_ATTN_EXT_BANDED:
                     {
                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads
                         const int64_t DK = node->src[1]->ne[0];
@@ -3603,8 +3670,20 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         n_threads = threadpool->n_threads;
     }
 
-    // Kick all threads to start the new graph
-    ggml_graph_compute_kickoff(threadpool, n_threads);
+    if (n_threads == 1) {
+        // no worker runs this graph: publish it without waking (or resuming) the pool
+        if (threadpool->pause) {
+            // what resume would apply to the calling thread
+            ggml_thread_apply_priority(threadpool->prio);
+            if (ggml_thread_cpumask_is_valid(threadpool->workers[0].cpumask)) {
+                ggml_thread_apply_affinity(threadpool->workers[0].cpumask);
+            }
+        }
+        int n_graph = atomic_load_explicit(&threadpool->n_graph, memory_order_relaxed) >> GGML_THREADPOOL_N_THREADS_BITS;
+        atomic_store_explicit(&threadpool->n_graph, ((n_graph + 1) << GGML_THREADPOOL_N_THREADS_BITS) | 1, memory_order_seq_cst);
+    } else {
+        ggml_graph_compute_kickoff(threadpool, n_threads);
+    }
 
     // This is a work thread too
     ggml_graph_compute_thread(&threadpool->workers[0]);
@@ -4091,6 +4170,10 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+        }
+        {
+            const char * env = getenv("GGML_CPU_MMID_MULTI");
+            ggml_cpu_mmid_multi = env == NULL || atoi(env) != 0;
         }
 
         is_first_call = false;

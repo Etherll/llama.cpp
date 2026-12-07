@@ -15,11 +15,13 @@ enum common_params_fit_status {
 // a second model that shares the devices of the main model, e.g. a draft model
 //   - its context follows the context of the main model, so its memory is measured again whenever that context changes
 //   - shares_model tells the fit that the weights are already counted in the main model, as for an MTP context
+//   - backend_sampling adds the backend sampler of the speculative decoder to the measured draft graph
 struct common_fit_extra_model {
     std::vector<std::string> paths_model;
     llama_model_params * mparams;
     llama_context_params * cparams;
     bool shares_model;
+    bool backend_sampling = true; // the speculative decoder offloads draft sampling to the backend (its default)
 };
 
 // fits mparams and cparams to free device memory (assumes system memory is unlimited)
@@ -36,6 +38,7 @@ common_params_fit_status common_fit_params(
                              size_t * margins,               // margins of memory to leave per device in bytes
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
+                               bool   moe_cache_auto,        // set llama_context_params::moe_cache_size from the free memory
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
 // print estimated memory to stdout
@@ -108,3 +111,8 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
+
+// unified memory: the free memory an integrated GPU keeps once the host weights no placement moves (the input layer, for example a
+// per-layer embedding table of 11-20 GB) are resident in the same memory. host_avail is the free host memory (-1 if unknown: the
+// resident bytes are subtracted from dev_free instead)
+int64_t common_fit_uma_free(int64_t dev_free, int64_t host_avail, int64_t host_resident);

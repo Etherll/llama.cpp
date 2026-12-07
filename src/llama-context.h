@@ -59,6 +59,7 @@ struct llama_context {
     void sched_reserve();
 
     void synchronize();
+    void synchronize_sampling();
 
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
@@ -248,7 +249,7 @@ private:
 
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
-    uint32_t output_reserve(int32_t n_outputs);
+    uint32_t output_reserve(int32_t n_outputs, bool sampled_ids = false, bool sampled_probs = false);
 
     void output_reorder();
 
@@ -319,6 +320,9 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static ggml_backend_sched_prefetch_mode sched_prefetch_mode(const ggml_tensor * src, const ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+
+    bool sched_copy_all_experts(const ggml_tensor * src, const ggml_tensor * ids) const;
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -368,6 +372,7 @@ private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
+        bool outputs_ready = false;
         // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
@@ -412,6 +417,27 @@ private:
 
     sched_params sched_params_cur;
 
+    // a draft context (an MTP context, or one that reads the target context, e.g. DFlash / DSpark) alternates between
+    // graphs of different kinds in every draft step, e.g. the injection of the target features (embd input) and the
+    // draft decode (token input)
+    // a graph can only be reused while the scheduler still holds its allocation, so each kind gets its own scheduler and
+    // graph results: sched, gf_res_prev and gf_res_prev_active belong to graph kind sched_kind, sched_slots[k] holds the
+    // ones of kind k while another kind is active
+    struct sched_slot {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    std::array<sched_slot, 4> sched_slots; // kind = (embd input) | 2*(encoder graph)
+    int                       sched_kind = 0;
+
+    // make the scheduler and graph results of graph kind `kind` active, created on first use
+    void sched_select(int kind);
+
+    // make kind 0 active and free the other schedulers, before the scheduler is reserved or reset
+    void sched_slots_free();
+
     bool sched_need_reserve = true;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
@@ -423,11 +449,18 @@ private:
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
+        std::vector<int32_t> counts; // tokens per expert, empty if the ids were not read
+        bool                 all = false;
+
+        std::vector<std::pair<size_t, size_t>> uploads;
+        std::vector<ggml_backend_copy_region>   regions;
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            counts.clear();
+            all = false;
         }
     };
 
@@ -437,6 +470,33 @@ private:
     // graph size is the same as the previously scheduled one (unexpected) or different
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
+
+    // the MoE cache admits the most used experts at the end of a prompt (see moe_cache_seed_begin): seed reads the ids of this ubatch before its copies;
+    // seed_prev seeds from the routing of an earlier ubatch, so the copies of this ubatch do not wait for its ids
+    bool moe_cache_seed         = false;
+    bool moe_cache_seed_prev    = false;
+    bool moe_cache_record       = false;
+    bool moe_cache_seed_enabled = true;
+
+    // moe_cache_seed when the current graph was allocated: the scheduler plans the expert copies with it
+    bool moe_cache_seed_graph = false;
+
+    // routing of the last large ubatch (expert tensor, ids), valid until the next graph build
+    std::vector<std::pair<const ggml_tensor *, const ggml_tensor *>> moe_cache_ids;
+
+    llama_seq_id moe_cache_seq     = -1;
+    llama_pos    moe_cache_pos_next = -1;
+
+    void moe_cache_seed_begin(const llama_ubatch & ubatch, bool last_large, int64_t n_outputs_ub);
+    void moe_cache_seed_end(const llama_ubatch & ubatch, int64_t n_outputs_ub);
+
+    int64_t prefetch_min_batch = 256;
+
+    // copies the whole host experts ahead of the routing (GGML_SCHED_PREFETCH_EXPERTS=1), off by default: a prompt routes to far fewer than all experts,
+    // and on a slow host link (e.g. PCIe x4 with pageable mmap'ed weights) the extra bytes cost more than the overlap gains
+    bool prefetch_experts = false;
+
+    int64_t prefetch_n_tokens = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
@@ -483,6 +543,10 @@ private:
     // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
+    // placeholders for the target tensors of a shared MTP head measured without a target, see cparams.tok_embd_tgt
+    ggml_context_ptr        ctx_tgt_placeholder;
+    ggml_backend_buffer_ptr buf_tgt_placeholder;
+
     ggml_context_ptr        ctx_h_nextn_dev;
     ggml_backend_buffer_ptr buf_h_nextn_dev;
     ggml_tensor *           h_nextn_dev = nullptr;

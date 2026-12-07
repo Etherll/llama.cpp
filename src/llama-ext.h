@@ -109,10 +109,18 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// the bytes of the model's weights in host buffer types that no placement moves (also of a no_alloc measurement): input = the
+// input-layer tensors (token_embd, per_layer_token_embd, ...) not read lazily, lazy = the tensors read on demand from a mapping
+// (TENSOR_READ_LAZY, never resident)
+LLAMA_API void llama_model_host_fixed_weights(const struct llama_model * model, size_t * input, size_t * lazy);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);
+
+// smallest MoE cache size that caches every layer with all of its experts in host memory, 0 if no layer would be cached
+LLAMA_API size_t llama_model_moe_cache_min_size(const struct llama_model * model);
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
@@ -157,6 +165,10 @@ LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, in
 // Label of option i of a decision model ("<arch>.decision.labels"), nullptr past the last one
 LLAMA_API const char * llama_model_decision_label(const struct llama_model * model, uint32_t i);
 
+// Run a pending scheduler reserve now instead of on the next decode, e.g. so that the memory breakdown of an
+// allocation-free context reflects flags that change the graph shape
+LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
 //
 // model/context data extraction
 //
@@ -176,3 +188,14 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+LLAMA_API bool llama_moe_cache_device_lookup_supported(ggml_backend_dev_t dev);
+
+// copies the CPU_Mapped tensors into one new anonymous host buffer and points them at it; the caller owns the buffer, nullptr if none was moved
+// used by the MoE cache when the device lookup cannot map memory-mapped experts (hipHostRegister on a read-only file mapping)
+LLAMA_API ggml_backend_buffer_t llama_moe_cache_materialize_mapped(struct ggml_tensor ** tensors, size_t n_tensors);
+
+// MemAvailable capped by the cgroup v1/v2 limits of this process and its ancestors, non-shmem page cache counted as reclaimable; 0 if unknown, at least 1 if known (1 when exhausted)
+LLAMA_API uint64_t llama_moe_cache_available_memory_linux(const char * root);
+
+LLAMA_API uint64_t llama_moe_cache_available_memory(void);

@@ -233,7 +233,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
-        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+        // Turing builds never take the wide tile below, so a q8_0 / q4_0 cache keeps the per-query gather there
+        const bool wide_dense_only = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING &&
+            ggml_cuda_fattn_sparse_qkv_enabled() && ggml_cuda_fattn_sparse_qkv_types(dst);
+        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2 && !wide_dense_only) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
             return;
         }
@@ -615,6 +618,27 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
     vec_case(ctx, dst);
 }
 
+// sparse decode of 1-2 rows (Ada+ sends 2 rows to vec) over q8_0 / q4_0 K/V: MMA converts and reads only the selected rows, vec reads every cell
+static bool ggml_cuda_fattn_sparse_qkv_decode(const int cc, const ggml_tensor * dst, const bool gqa_opt_applies) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(cc, dst, gqa_opt_applies);
+    return false;
+#else
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    if (!ggml_cuda_fattn_sparse_qkv_enabled() || !GGML_CUDA_CC_IS_NVIDIA(cc) || !gqa_opt_applies || Q->ne[1] > 2 ||
+            !ggml_cuda_fattn_sparse_qkv_types(dst)) {
+        return false;
+    }
+
+    const int gqa_ratio = Q->ne[2] / K->ne[2];
+    return gqa_ratio > 4 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
+        ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
@@ -639,6 +663,70 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         default:
             return false;
     }
+}
+
+bool ggml_cuda_flash_attn_ext_banded_use_mma(const int device, const ggml_tensor * dst) {
+#ifndef FLASH_ATTN_AVAILABLE
+    // with GGML_CUDA_FA=OFF there is no MMA kernel to delegate to, use the standalone banded kernel
+    GGML_UNUSED(device); GGML_UNUSED(dst);
+    return false;
+#endif // FLASH_ATTN_AVAILABLE
+
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT_BANDED) {
+        return false;
+    }
+
+    const ggml_tensor * Q   = dst->src[0];
+    const ggml_tensor * K   = dst->src[1];
+    const ggml_tensor * V   = dst->src[2];
+    const ggml_tensor * rel = dst->src[6];
+
+    if (!Q || !K || !V || !rel) {
+        return false;
+    }
+
+    if (ggml_cuda_banded_mma_disabled()) {
+        return false;
+    }
+
+    // the MMA kernel passes rel in the sinks slot, and indexes it by cell distance only
+    if (dst->src[4] || dst->src[7]) {
+        return false;
+    }
+
+    // flash attention masks with the mask tensor only
+    if (ggml_flash_attn_ext_banded_is_causal(dst)) {
+        return false;
+    }
+
+    // flash attention reads a contiguous mask
+    if (dst->src[3] && !ggml_is_contiguous(dst->src[3])) {
+        return false;
+    }
+
+    // the MMA ABI indexes rel linearly and by Q's batch
+    if (rel->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel) ||
+        rel->ne[3] != Q->ne[3] || rel->ne[0] > (1 << 20)) {
+        return false;
+    }
+
+    if (K->type == GGML_TYPE_F32 || V->type == GGML_TYPE_F32) {
+        return false;
+    }
+
+    // F16 K/V are read in place with 16-byte loads, the banded kernels read other rows
+    for (const ggml_tensor * t : {K, V}) {
+        if (t->type == GGML_TYPE_F16 &&
+                ((uintptr_t) t->data % 16 != 0 || t->nb[1] % 16 != 0 || t->nb[2] % 16 != 0 || t->nb[3] % 16 != 0)) {
+            return false;
+        }
+    }
+
+    if ((Q->ne[0] != 64 && Q->ne[0] != 128) || V->ne[0] != Q->ne[0]) {
+        return false;
+    }
+
+    return turing_mma_available(ggml_cuda_info().devices[device].cc);
 }
 
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
@@ -684,6 +772,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     const int cc = ggml_cuda_info().devices[device].cc;
+
+    if (ggml_cuda_flash_attn_ext_banded_use_mma(device, dst)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
 
     switch (K->ne[0]) {
         case  40:
@@ -790,6 +882,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
+        // B200-measured: vector kernel beats MMA up to 4 rows with a mask per head (no GQA packing); loses at 8.
+        static const bool dc_tuning_disabled = getenv("GGML_CUDA_DISABLE_BLACKWELL_DC_DECODE_TUNING") != nullptr;
+        if (!dc_tuning_disabled && GGML_CUDA_CC_HAS_SMALL_BATCH_TUNING(cc) && can_use_vector_kernel && !gqa_opt_applies &&
+                Q->ne[1] <= 4 && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
                 // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4
@@ -801,6 +899,9 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     return BEST_FATTN_KERNEL_VEC;
                 }
             } else {
+                if (ggml_cuda_fattn_sparse_qkv_decode(cc, dst, gqa_opt_applies)) {
+                    return BEST_FATTN_KERNEL_MMA_F16;
+                }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
                     if (Q->ne[1] <= 2) {
                         return BEST_FATTN_KERNEL_VEC;
@@ -884,7 +985,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 }
 
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
-    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -892,6 +993,11 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
+
+    // the banded kernels read or convert K/V themselves; only the delegated FA kernel uses the F16 extra
+    if (dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED && !ggml_cuda_flash_attn_ext_banded_use_mma(device, dst)) {
+        return ggml_nbytes(dst);
+    }
 
     const best_fattn_kernel kernel = ggml_cuda_get_best_fattn_kernel(device, dst);
 

@@ -190,6 +190,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
     llama_build_and_test(test-llama-grammar.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-mmap-populate-budget.cpp LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -283,6 +284,16 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# the greedy argmax of common_sampler_sample selects what the sampler chain selects, also with its kill switches set
+llama_build_and_test(test-sampling-greedy-argmax.cpp ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+set_tests_properties(test-sampling-greedy-argmax PROPERTIES FIXTURES_REQUIRED speculative-model)
+foreach(GA_ENV "LLAMA_SAMPLE_GREEDY_FAST=0" "LLAMA_SAMPLE_GREEDY_PENALTY=0")
+    string(REGEX REPLACE "^LLAMA_SAMPLE_([A-Z_]+)=([0-9])$" "\\1_\\2" GA_SUFFIX "${GA_ENV}")
+    string(TOLOWER "${GA_SUFFIX}" GA_SUFFIX)
+    llama_test(test-sampling-greedy-argmax NAME test-sampling-greedy-argmax-${GA_SUFFIX} ARGS "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-sampling-greedy-argmax-${GA_SUFFIX} PROPERTIES FIXTURES_REQUIRED speculative-model ENVIRONMENT "${GA_ENV}")
+endforeach()
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
@@ -318,6 +329,7 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
 llama_build_and_test(test-log.cpp  LABEL behavior)
+llama_build_and_test(test-fit-uma.cpp)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
@@ -377,6 +389,9 @@ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
+llama_build_and_test(test-flash-attn-bias.cpp LINK ggml)
+llama_build_and_test(test-flash-attn-generic-hash.cpp LINK ggml)
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
@@ -388,6 +403,7 @@ llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+llama_build_and_test(test-flash-attn-banded-causal.cpp LINK ggml)
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
@@ -403,6 +419,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-conv-1d.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-gelu-quick.cpp  LABEL "main behavior backend"  LINK ggml)
+    llama_build_and_test(test-mmid-multi.cpp  LABEL "main behavior backend"  LINK ggml)
 endif()
 
 # libmtmd
@@ -445,6 +462,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml{,-backend}-impl.h
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
+
+llama_build_and_test(test-moe-cache-materialize.cpp LINK llama)
+llama_build_and_test(test-moe-cache-available-memory.cpp LINK llama)
 
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
