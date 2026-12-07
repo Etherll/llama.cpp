@@ -1,0 +1,48 @@
+#pragma once
+// TKV (experiment): tiered KV cache for sparse (top-k) attention.
+//
+// The K/V cache of every layer lives in pinned host memory that is mapped into the device address space. The device
+// holds one small K and one small V tensor shared by all layers: a ring of the most recent cells per layer, followed
+// by a scratch area. Before each attention the selection kernel pulls the groups (4 cells) the indexer picked from the
+// host store into the scratch area by itself, deduplicated across the rows of the ubatch. Nothing waits on the host.
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct ggml_tkv_params {
+    int      n_layers;
+    size_t   row_k;       // bytes of one K cell row
+    size_t   row_v;       // bytes of one V cell row
+    int64_t  n_cells;     // logical cells
+    int64_t  n_ring;      // device cells of one layer's ring, multiple of 4
+    int64_t  n_cache;     // device cells of one layer's cache that a decode ubatch addresses, multiple of 16
+    int64_t  n_pcache;    // device cells of one layer's whole cache, a multiple of n_cache
+    int64_t  n_scratch;   // device cells of one layer's spill area for larger ubatches
+    int64_t  n_total;     // device cells of the shared tensor, checked against the layout
+    int64_t  n_ram;       // groups of one layer kept in host memory, the others are read from a file; 0: all, no file
+    const char * file_dir; // directory of that (unnamed) file
+    void *   k_dev;       // device base of the shared K tensor
+    void *   v_dev;
+    int64_t  n_dec;       // out: leading cells of a layer's region [ring | decode spill | cache | spill] that a decode ubatch addresses
+    int64_t  n_fixed;     // out: cells of a layer's region before the spill area
+    int      id;          // out: id of this cache, 1.., for op_params[1] of the mask nodes ([0] is the layer + 1)
+    int64_t  n_region;    // out: cells of a layer's region, larger ubatches address a prefix of it
+};
+
+struct ggml_tkv_api {
+    void *  (*create)(struct ggml_tkv_params * params);
+    void    (*destroy)(void * h);
+    // ring row (relative to the layer's ring) of a logical cell that is about to be written
+    int64_t (*map_write)(void * h, int64_t cell);
+    void    (*print_stats)(void * h);
+    // most spill cells a prefill ubatch used since the last call, -1 without data
+    // n_union: the most cells of distinct groups outside the ring that such a ubatch picked
+    int     (*take_peak)(void * h, int * n_union);
+};
+
+#ifdef __cplusplus
+}
+#endif

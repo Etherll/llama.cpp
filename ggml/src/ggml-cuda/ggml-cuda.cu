@@ -3317,6 +3317,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             }
         }
 
+        // TKV: the blocking path of the tiered KV cache synchronizes the stream
+        if (node->op == GGML_OP_TOP_K_MASK && ggml_cuda_tkv_mask_needs_sync(node)) {
+            use_cuda_graph = false;
+        }
+
         if (!use_cuda_graph) {
             break;
         }
@@ -3494,6 +3499,29 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 }
 #endif // USE_CUDA_GRAPH
+
+// TKV profiling (experiment): GGML_CUDA_PROF=N prints per-op GPU time every N graph computes (needs GGML_CUDA_DISABLE_GRAPHS=1)
+#include <map>
+#include <string>
+struct ggml_cuda_prof_t {
+    int every = 0;
+    int n = 0;
+    int64_t t_last_end = 0, t_between = 0, t_inside = 0;
+    std::map<std::string, std::pair<int64_t, int64_t>> acc;
+    ggml_cuda_prof_t() { const char * e = getenv("GGML_CUDA_PROF"); every = e ? atoi(e) : 0; }
+    void dump() {
+        std::vector<std::pair<int64_t, std::string>> v;
+        int64_t tot = 0;
+        for (auto & kv : acc) { v.push_back({kv.second.first, kv.first}); tot += kv.second.first; }
+        std::sort(v.rbegin(), v.rend());
+        fprintf(stderr, "PROF: %d computes: inside %.3f ms/compute, between %.3f ms/compute, ops %.3f ms/compute\n", n, t_inside/1e3/n, t_between/1e3/n, tot/1e3/n);
+        for (size_t i = 0; i < v.size() && i < 45; ++i) {
+            fprintf(stderr, "PROF:   %-48s %8.1f us/compute  x%.1f\n", v[i].second.c_str(), (double) v[i].first/n, (double) acc[v[i].second].second/n);
+        }
+        acc.clear(); n = 0; t_between = 0; t_inside = 0;
+    }
+};
+static ggml_cuda_prof_t g_cuda_prof;
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, uint64_t graph_key) {
     bool graph_evaluated_or_captured = false;
@@ -3698,7 +3726,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
+                int64_t prof_t0 = 0;
+                if (g_cuda_prof.every > 0) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    prof_t0 = ggml_time_us();
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (g_cuda_prof.every > 0) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    std::string key = ggml_op_name(node->op);
+                    key += ":";
+                    for (const char * c = node->name; *c && key.size() < 46; ++c) { if (!(*c >= '0' && *c <= '9')) key += *c; }
+                    auto & a = g_cuda_prof.acc[key];
+                    a.first += ggml_time_us() - prof_t0;
+                    a.second += 1;
+                }
                 src1_cache.enabled = false;
                 src1_cache.invalidate_if_written(node);
                 if (!ok) {
@@ -3768,6 +3810,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->computes = true;
 
+    ggml_cuda_tkv_pre_graph();
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     uint64_t graph_key = 0;
@@ -3823,7 +3867,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
     }
 
+    const int64_t prof_g0 = ggml_time_us();
+    if (g_cuda_prof.every > 0 && g_cuda_prof.t_last_end) {
+        g_cuda_prof.t_between += prof_g0 - g_cuda_prof.t_last_end;
+    }
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+    if (g_cuda_prof.every > 0) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        g_cuda_prof.t_last_end = ggml_time_us();
+        g_cuda_prof.t_inside += g_cuda_prof.t_last_end - prof_g0;
+        if (++g_cuda_prof.n >= g_cuda_prof.every) {
+            g_cuda_prof.dump();
+        }
+    }
 
     ggml_cuda_depth_mix_shadow_flush(cuda_ctx, cgraph);
 
@@ -5456,6 +5512,9 @@ static bool ggml_backend_cuda_copy_regions_async(ggml_backend_t backend, const g
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_tkv_api") == 0) {
+        return (void *) ggml_cuda_tkv_get_api();
+    }
     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
         return (void *)ggml_backend_cuda_copy_regions_async;
     }

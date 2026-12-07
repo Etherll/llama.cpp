@@ -1993,11 +1993,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         sched_select(((ubatch.embd || ubatch.embd_row) ? 1 : 0) | (gtype == LLM_GRAPH_TYPE_ENCODER ? 2 : 0));
     }
 
+    // TKV (experiment): host time of a decode step, LLAMA_TKV_STATS
+    static const bool tkv_prof = getenv("LLAMA_TKV_STATS") != nullptr;
+    static int64_t tp_apply = 0, tp_graph = 0, tp_inputs = 0, tp_compute = 0, tp_outside = 0, tp_last = 0, tp_n = 0;
+    const int64_t tp0 = tkv_prof ? ggml_time_us() : 0;
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    const int64_t tp1 = tkv_prof ? ggml_time_us() : 0;
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
@@ -2044,6 +2050,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         moe_cache_seed_graph = moe_cache_seed;
     }
 
+    const int64_t tp2 = tkv_prof ? ggml_time_us() : 0;
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
@@ -2058,7 +2065,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         moe_cache->prepare(ubatch.n_tokens);
     }
 
+    const int64_t tp3 = tkv_prof ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (tkv_prof && ubatch.n_tokens <= 4 && !is_draft) {
+        const int64_t tp4 = ggml_time_us();
+        tp_apply += tp1 - tp0; tp_graph += tp2 - tp1; tp_inputs += tp3 - tp2; tp_compute += tp4 - tp3;
+        if (tp_last) {
+            tp_outside += tp0 - tp_last;
+        }
+        tp_last = tp4;
+        if (++tp_n % 500 == 0) {
+            fprintf(stderr, "TKV step: apply %.1f us, graph %.1f us, inputs %.1f us, compute(enqueue) %.1f us, outside %.1f us\n",
+                    tp_apply/500.0, tp_graph/500.0, tp_inputs/500.0, tp_compute/500.0, tp_outside/500.0);
+            tp_apply = tp_graph = tp_inputs = tp_compute = tp_outside = 0;
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
