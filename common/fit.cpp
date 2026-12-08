@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <memory>
 #include <cstdlib>
+#include <regex>
 #include <set>
 #include <string>
 #include <type_traits>
@@ -789,6 +790,38 @@ static void common_params_fit_impl(
             if (projected_free_per_device[0] >= margins[0]) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                // --moe-cache-mib auto with a placement of the user that fits as it is (--cpu-moe, --n-cpu-moe, -ot): the memory left over
+                // caches the experts that the user keeps in system memory
+                if (moe_cache_auto && cparams->moe_cache_size == 0 && mparams->tensor_buft_overrides != nullptr &&
+                        mparams->tensor_buft_overrides[0].pattern != nullptr) {
+                    size_t cache_min_size = 0;
+                    LOG_TRC("%s: getting device memory data of the user placement for a MoE cache:\n", __func__);
+                    dmds_t dmds_nc = common_get_device_memory_data_impl(
+                        paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level, &cache_min_size);
+                    add_extra_memory(dmds_nc, mparams);
+                    const int64_t target    = int64_t(dmds_nc[0].free) - margins[0];
+                    const int64_t cache_min = 2*int64_t(cache_min_size);
+                    int64_t cache = target - int64_t(dmds_nc[0].mb.total());
+                    for (int i = 0; i < 4 && cache_min > 0 && cache >= cache_min; i++) {
+                        cache -= cache % MiB;
+                        cparams->moe_cache_size = cache;
+                        LOG_TRC("%s: getting device memory data with a MoE cache of %" PRId64 " MiB:\n", __func__, cache/MiB);
+                        dmds_t dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+                        add_extra_memory(dmds, mparams);
+                        if (dmds[0].mb.total() <= dmds_nc[0].mb.total()) {
+                            cparams->moe_cache_size = 0; // no layer of this placement reads the cache
+                            break;
+                        }
+                        const int64_t overshoot = int64_t(dmds[0].mb.total()) - target;
+                        if (overshoot <= 0) {
+                            LOG_INF("%s: moe cache auto: experts kept in host RAM by the user, cache %" PRId64 " MiB (margin %" PRId64 " MiB)\n",
+                                __func__, cache/MiB, margins[0]/MiB);
+                            break;
+                        }
+                        cparams->moe_cache_size = 0;
+                        cache -= GGML_PAD(overshoot, MiB);
+                    }
+                }
                 return;
             }
         } else {
@@ -1497,6 +1530,112 @@ static void common_params_fit_impl(
     set_final_placement();
 }
 
+// whether the placement in mparams keeps routed experts in system memory: a layer on the CPU, or an override of its expert tensors to a
+// host buffer (the first override whose pattern matches the name wins, as in the model loader)
+static bool common_fit_experts_on_host(const llama_model_params * mparams, uint32_t hp_ngl) {
+    const int64_t n_gpu = mparams->n_gpu_layers < 0 ? int64_t(hp_ngl) + 1 : int64_t(mparams->n_gpu_layers);
+    if (n_gpu < int64_t(hp_ngl) + 1) {
+        return true;
+    }
+    std::vector<std::regex> patterns;
+    std::vector<bool>       host;
+    for (const llama_model_tensor_buft_override * o = mparams->tensor_buft_overrides; o != nullptr && o->pattern != nullptr; o++) {
+        try {
+            patterns.emplace_back(o->pattern);
+            host.push_back(o->buft != nullptr && ggml_backend_buft_is_host(o->buft));
+        } catch (const std::regex_error &) {
+            // the loader rejects an invalid pattern anyway
+        }
+    }
+    for (uint32_t il = 0; il < hp_ngl; il++) {
+        for (const char * family : {"ffn_down_exps", "ffn_gate_up_exps"}) {
+            const std::string name = "blk." + std::to_string(il) + "." + family + ".weight";
+            for (size_t i = 0; i < patterns.size(); i++) {
+                if (std::regex_search(name, patterns[i])) {
+                    if (host[i]) {
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// a prompt ubatch uploads the weights of the experts in system memory once (op offload, or the misses of the MoE cache), so prefill
+// speed grows with the ubatch until that upload is no longer the cost: the largest ubatch up to n_ubatch_max whose extra compute buffer
+// takes at most a quarter of the device memory the experts get in the fitted placement (MoE cache or experts in device memory)
+static uint32_t common_fit_ubatch(
+        const std::vector<std::string> & paths_model, const llama_model_params * mparams, const llama_context_params * cparams,
+        const size_t * margins, uint32_t n_ubatch_max, ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    static const char * pattern_moe_all = "blk\\.\\d+\\.ffn_(up|down|gate_up|gate)_(ch|)exps";
+
+    std::vector<ggml_backend_dev_t> devs;
+    uint32_t hp_ngl = 0, hp_nsk = 0, hp_nct = 0, hp_nex = 0;
+
+    // the dense part of the fitted placement: its overrides followed by every expert in system memory, without the MoE cache
+    std::vector<llama_model_tensor_buft_override> tbo;
+    for (const llama_model_tensor_buft_override * o = mparams->tensor_buft_overrides; o != nullptr && o->pattern != nullptr; o++) {
+        tbo.push_back(*o);
+    }
+    if (tbo.size() + 2 > llama_max_tensor_buft_overrides()) {
+        return cparams->n_ubatch;
+    }
+    tbo.push_back({pattern_moe_all, ggml_backend_cpu_buffer_type()});
+    tbo.push_back({nullptr, nullptr});
+    llama_model_params   mp = *mparams;
+    llama_context_params cp = *cparams;
+    mp.tensor_buft_overrides = tbo.data();
+    cp.moe_cache_size        = 0;
+
+    LOG_TRC("%s: getting device memory data of the dense weights at n_ubatch = %" PRIu32 ":\n", __func__, cp.n_ubatch);
+    const auto dmds0 = common_get_device_memory_data_impl(paths_model, &mp, &cp, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+    if (hp_nex == 0 || devs.size() != 1 || !common_fit_experts_on_host(mparams, hp_ngl)) {
+        return cparams->n_ubatch;
+    }
+    const int64_t budget = int64_t(dmds0[0].free) - int64_t(margins[0]) - int64_t(dmds0[0].mb.total());
+    if (budget <= 0) {
+        return cparams->n_ubatch;
+    }
+
+    // the size of all routed experts: every layer on the device, with and without the experts in system memory
+    int64_t experts = 0;
+    {
+        llama_model_params mpf = *mparams;
+        mpf.n_gpu_layers = -1;
+        const llama_model_tensor_buft_override tbo_host[2] = {{pattern_moe_all, ggml_backend_cpu_buffer_type()}, {nullptr, nullptr}};
+        const llama_model_tensor_buft_override tbo_none[1] = {{nullptr, nullptr}};
+        std::vector<ggml_backend_dev_t> devs_f;
+        uint32_t ngl_f = 0, nsk_f = 0, nct_f = 0, nex_f = 0;
+        mpf.tensor_buft_overrides = tbo_host;
+        const auto dh = common_get_device_memory_data_impl(paths_model, &mpf, &cp, devs_f, ngl_f, nsk_f, nct_f, nex_f, log_level);
+        mpf.tensor_buft_overrides = tbo_none;
+        const auto dd = common_get_device_memory_data_impl(paths_model, &mpf, &cp, devs_f, ngl_f, nsk_f, nct_f, nex_f, log_level);
+        experts = std::max<int64_t>(0, int64_t(dd[0].mb.model) - int64_t(dh[0].mb.model));
+    }
+    // a larger compute buffer takes device memory from the experts, which slows token generation;
+    // allow it in memory the experts cannot use plus 1/16 of the rest
+    const int64_t allowed = std::max<int64_t>(0, budget - experts) + std::min(budget, experts)/16;
+    for (const uint32_t ub : {8192u, 4096u, 2048u, 1024u}) {
+        if (ub > n_ubatch_max || ub <= cparams->n_ubatch || (cparams->n_ctx > 0 && ub > cparams->n_ctx)) {
+            continue;
+        }
+        cp.n_ubatch = ub;
+        cp.n_batch  = std::max(cparams->n_batch, ub);
+        LOG_TRC("%s: getting device memory data of the dense weights at n_ubatch = %" PRIu32 ":\n", __func__, ub);
+        const auto dmds = common_get_device_memory_data_impl(paths_model, &mp, &cp, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        const int64_t extra = int64_t(dmds[0].mb.total()) - int64_t(dmds0[0].mb.total());
+        LOG_TRC("%s: n_ubatch = %" PRIu32 ": %" PRId64 " MiB more compute buffer, %" PRId64 " MiB of device memory for %" PRId64 " MiB of experts, %" PRId64 " MiB allowed\n",
+            __func__, ub, extra/MiB, budget/MiB, experts/MiB, allowed/MiB);
+        if (extra <= allowed) {
+            return ub;
+        }
+    }
+    return cparams->n_ubatch;
+}
+
 enum common_params_fit_status common_fit_params(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
@@ -1507,18 +1646,67 @@ enum common_params_fit_status common_fit_params(
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
         bool moe_cache_auto,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        uint32_t n_ubatch_max) {
     const int64_t t0_us = llama_time_us();
-    common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
-    try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
-        LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
-    } catch (const common_params_fit_exception & e) {
-        LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
-        status = COMMON_PARAMS_FIT_STATUS_FAILURE;
-    } catch (const std::runtime_error & e) {
-        LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
-        status = COMMON_PARAMS_FIT_STATUS_ERROR;
+
+    // the inputs, for a second fit at a larger ubatch
+    const llama_model_params   mparams_in = *mparams;
+    const llama_context_params cparams_in = *cparams;
+    std::vector<llama_model_tensor_buft_override> tbo_in;
+    for (const llama_model_tensor_buft_override * o = mparams->tensor_buft_overrides; o != nullptr && o->pattern != nullptr; o++) {
+        tbo_in.push_back(*o);
+    }
+    const std::vector<float> ts_in(tensor_split, tensor_split + llama_max_devices());
+
+    auto fit = [&]() {
+        common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
+        try {
+            common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, moe_cache_auto, log_level);
+            LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
+        } catch (const common_params_fit_exception & e) {
+            LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());
+            status = COMMON_PARAMS_FIT_STATUS_FAILURE;
+        } catch (const std::runtime_error & e) {
+            LOG_ERR("%s: encountered an error while trying to fit params to free device memory: %s\n", __func__, e.what());
+            status = COMMON_PARAMS_FIT_STATUS_ERROR;
+        }
+        return status;
+    };
+    // the fit writes its placement into the buffers the inputs may point to
+    auto restore = [&](uint32_t n_ubatch) {
+        *mparams = mparams_in;
+        *cparams = cparams_in;
+        if (mparams_in.tensor_buft_overrides == tensor_buft_overrides) {
+            std::copy(tbo_in.begin(), tbo_in.end(), tensor_buft_overrides);
+            tensor_buft_overrides[tbo_in.size()] = {nullptr, nullptr};
+        }
+        std::copy(ts_in.begin(), ts_in.end(), tensor_split);
+        cparams->n_ubatch = n_ubatch;
+        cparams->n_batch  = std::max(cparams_in.n_batch, n_ubatch);
+    };
+
+    common_params_fit_status status = fit();
+
+    if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS && n_ubatch_max > cparams->n_ubatch) {
+        uint32_t ub = cparams->n_ubatch;
+        try {
+            ub = common_fit_ubatch(paths_model, mparams, cparams, margins, n_ubatch_max, log_level);
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: failed to measure larger ubatches: %s\n", __func__, e.what());
+        }
+        if (ub > cparams->n_ubatch) {
+            const uint32_t n_ctx_fit = cparams->n_ctx;
+            restore(ub);
+            status = fit();
+            if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS && cparams->n_ctx >= n_ctx_fit) {
+                LOG_INF("%s: MoE experts in system memory: n_ubatch = %" PRIu32 " for faster prompt processing (-ub sets it)\n", __func__, ub);
+            } else {
+                LOG_INF("%s: n_ubatch = %" PRIu32 " does not fit next to the context, keeping %" PRIu32 "\n", __func__, ub, cparams_in.n_ubatch);
+                restore(cparams_in.n_ubatch);
+                status = fit();
+            }
+        }
     }
     const int64_t t1_us = llama_time_us();
     LOG_TRC("%s: fitting params to free memory took %.2f seconds\n", __func__, (t1_us - t0_us) * 1e-6);

@@ -1390,7 +1390,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.moe_cache_auto,
-        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+        params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
+        // the prompt ubatch of experts in system memory: up to 8192, within -b when it is given
+        params.n_ubatch_set ? 0 : (params.n_batch_set ? (uint32_t) params.n_batch : 8192u));
+
+    params.n_ubatch = (int32_t) cparams.n_ubatch;
+    params.n_batch  = (int32_t) cparams.n_batch;
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :

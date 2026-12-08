@@ -39,7 +39,8 @@ common_params_fit_status common_fit_params(
                            uint32_t   n_ctx_min,             // minimum context size to set when trying to reduce memory use
        const common_fit_extra_model * extra,                  // model to fit alongside the main one, nullptr if there is none
                                bool   moe_cache_auto,        // set llama_context_params::moe_cache_size from the free memory
-                     ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
+                     ggml_log_level   log_level,             // minimum log level to print during fitting, lower levels go to debug log
+                           uint32_t   n_ubatch_max = 0);     // when routed experts end up in system memory, raise n_ubatch (and n_batch) up to this, 0 = keep
 
 // print estimated memory to stdout
 void common_fit_print(
