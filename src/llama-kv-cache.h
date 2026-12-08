@@ -336,6 +336,7 @@ private:
     uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
     uint32_t tkv_ub_cap = 0;
     int32_t  tkv_id = 0;
+    ggml_backend_dev_t tkv_dev = nullptr; // the GPU of a tiered cache, or of a compact indexer cache beside one
     uint32_t idxc_ring  = 0;
     uint32_t idxc_pools = 0;
 

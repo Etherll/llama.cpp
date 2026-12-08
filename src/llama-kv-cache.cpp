@@ -108,6 +108,7 @@ llama_kv_cache::llama_kv_cache(
     uint32_t kv_size_dev = kv_size;
     {
         static bool tkv_taken = false;
+        static ggml_backend_dev_t tkv_dev_taken = nullptr; // the GPU of the tiered caches
         const char * env = getenv("LLAMA_TKV_HOT");
         const bool is_idx = strcmp(name_tag, "idx_") == 0;
         if (env && tkv_taken && is_idx && offload && !no_alloc && n_stream == 1 && !other && hparams.indexer_kpool == 4 && idxc_ring == 0) {
@@ -115,6 +116,7 @@ llama_kv_cache::llama_kv_cache(
             const uint32_t ring = GGML_PAD((uint32_t) (env_ring ? atoll(env_ring) : 16384), 256);
             if (ring > 0 && kv_size/4 + ring + 512 < kv_size) {
                 idxc_ring   = ring;
+                tkv_dev     = tkv_dev_taken;
                 idxc_pools  = GGML_PAD(kv_size/4 + 1, 256);
                 kv_size_dev = idxc_pools + idxc_ring;
                 LLAMA_LOG_INFO("%s: compact indexer cache: %u pool rows + %u ring rows\n", __func__, idxc_pools, idxc_ring);
@@ -127,9 +129,13 @@ llama_kv_cache::llama_kv_cache(
                 if (hparams.has_kv(il) && (!filter || filter(il)) && hparams.dsv4_compress_ratios[il] != 4) {
                     all_qsa = false;
                 }
-                // the layers share one device tensor: with a layer of the cache on the CPU or on another GPU, stay untiered
+                // the layers share one device tensor on one GPU; a layer whose weights are on the CPU keeps its cache
+                // there too (its attention follows the cache), a second GPU stays untiered
                 if (hparams.has_kv(il) && (!filter || filter(il))) {
                     auto * dev = model.dev_layer(il);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
                     if (tkv_dev0 == nullptr) {
                         tkv_dev0 = dev;
                     }
@@ -137,6 +143,9 @@ llama_kv_cache::llama_kv_cache(
                         all_qsa = false;
                     }
                 }
+            }
+            if (tkv_dev0 == nullptr) {
+                all_qsa = false;
             }
             uint32_t n_kv_layers = 0;
             for (uint32_t il = 0; il < n_layer; il++) {
@@ -163,9 +172,11 @@ llama_kv_cache::llama_kv_cache(
                 tkv_region  = region;
                 kv_size_dev = n_kv_layers*region;
                 tkv_taken   = true;
+                tkv_dev     = tkv_dev0;
+                tkv_dev_taken = tkv_dev0;
             } else {
-                LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer and all of them on one GPU; "
-                        "to save VRAM keep every layer on the GPU with -ngl 999 and move experts to the CPU with --n-cpu-moe N or -cmoe)\n", __func__);
+                LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer and one GPU for the layers "
+                        "that are not on the CPU)\n", __func__);
             }
         }
     }
@@ -283,7 +294,8 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            // TKV: every layer of a tiered cache (and of its compact indexer cache) lives on the tier's GPU
+            auto * dev = tkv_dev ? tkv_dev : model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -375,7 +387,7 @@ llama_kv_cache::llama_kv_cache(
 
     if (tkv_hot > 0) {
         GGML_ASSERT(!layers.empty());
-        auto * dev = model.dev_layer(layers[0].il);
+        auto * dev = tkv_dev ? tkv_dev : model.dev_layer(layers[0].il);
         tkv_api = (const ggml_tkv_api *) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_tkv_api");
         if (tkv_api == nullptr) {
             throw std::runtime_error("LLAMA_TKV_HOT: the backend has no tiered KV support");
