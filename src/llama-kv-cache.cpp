@@ -416,6 +416,8 @@ llama_kv_cache::llama_kv_cache(
         tkv = tkv_api->create(&tp);
         tkv_dec   = (uint32_t) tp.n_dec;
         tkv_fixed = (uint32_t) tp.n_fixed;
+        tkv_cache_base = (uint32_t) tp.n_cache_base;
+        tkv_spill_min  = (uint32_t) tp.n_spill_min;
         tkv_id    = tp.id;
         if (tkv == nullptr) {
             throw std::runtime_error("LLAMA_TKV_HOT: failed to create the tiered KV cache");
@@ -1506,6 +1508,12 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         }
         // larger ubatches: the groups that spill cannot outnumber the cells in use
         const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
+        // while the context fits in the cache, a prefix of it as large as the context and a small spill area
+        // (the layout is defined in ggml-tkv)
+        const uint32_t pc = std::max(GGML_PAD(used, 8192), tkv_cache);
+        if (pc < tkv_pcache) {
+            return tkv_cache_base + pc + tkv_spill_min;
+        }
         return tkv_fixed + std::min(tkv_scratch, GGML_PAD(used, 8192));
     }
 

@@ -333,6 +333,7 @@ private:
     uint32_t tkv_ring = 0; // ring cells of one layer in the shared device tensor
     uint32_t tkv_cache = 0, tkv_pcache = 0, tkv_scratch = 0; // decode cache, whole cache and spill cells of one layer
     uint32_t tkv_fixed = 0;     // cells of a layer's region before the spill area
+    uint32_t tkv_cache_base = 0, tkv_spill_min = 0;
     uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
     uint32_t tkv_ub_cap = 0;
     int32_t  tkv_id = 0;
