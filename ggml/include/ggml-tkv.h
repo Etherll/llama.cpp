@@ -31,6 +31,10 @@ struct ggml_tkv_params {
     int64_t  n_fixed;     // out: cells of a layer's region before the spill area
     int      id;          // out: id of this cache, 1.., for op_params[1] of the mask nodes ([0] is the layer + 1)
     int64_t  n_region;    // out: cells of a layer's region, larger ubatches address a prefix of it
+    // out: a larger ubatch addresses [ring | decode spill | cache prefix | spill] with n_kv cells: the cache prefix
+    // is min(n_pcache, n_kv - n_cache_base - n_spill_min), the spill area the cells after it
+    int64_t  n_cache_base;
+    int64_t  n_spill_min;
 };
 
 struct ggml_tkv_api {

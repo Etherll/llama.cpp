@@ -183,6 +183,7 @@ static void ggml_cuda_op_top_k_mask_base(ggml_backend_cuda_context & ctx, ggml_t
 #define TKV_ST_UNION    144   // + layer: distinct groups outside the ring the last step picked
 #define TKV_ST_DMISS    2     // picked groups of the current mask op that are only in the file
 #define TKV_WAYS        4     // ways of a cache set
+#define TKV_SPILL_MIN   8192  // spill cells of a larger ubatch while the context fits in the cache
 #define TKV_ST_WORDS    256
 
 struct tkv_ring_op {
@@ -281,6 +282,7 @@ struct tkv_state {
     int32_t *  ptag_dev = nullptr; // the same for the prefill cache
     uint32_t * puse_dev = nullptr;
     bool flush_tags = false;
+    int32_t stale_lo = INT32_MAX, stale_hi = -1; // groups whose cached copies a ubatch makes stale
     int32_t *  work_dev = nullptr; // queued pulls of a step: group, device cell
     int32_t n_ring = 0;
 
@@ -396,6 +398,8 @@ static void * tkv_create(ggml_tkv_params * p) {
     s->n_region     = s->spill_base + p->n_scratch;
     GGML_ASSERT(s->n_dec % 256 == 0 && s->n_region % 256 == 0);
     p->n_fixed = s->spill_base;
+    p->n_cache_base = s->cache_base;
+    p->n_spill_min  = TKV_SPILL_MIN;
     s->n_total      = (int64_t) p->n_layers*s->n_region;
     GGML_ASSERT(s->n_total == p->n_total);
     p->n_region = s->n_region;
@@ -704,6 +708,14 @@ void ggml_cuda_tkv_pre_graph() {
     }
 }
 
+// drop the cached copies of the groups [lo, hi]
+static __global__ void tkv_untag_kernel(int32_t * tag, const int64_t n, const int32_t lo, const int32_t hi) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n && tag[i] >= lo && tag[i] <= hi) {
+        tag[i] = -1;
+    }
+}
+
 static void tkv_pre_graph(tkv_state * s) {
     s->dirty = false;
     const int64_t t0 = ggml_time_us();
@@ -808,8 +820,10 @@ static void tkv_pre_graph(tkv_state * s) {
         if (!op.load) {
             continue;
         }
+        // a group that comes back to the ring is rewritten: its cached copies are stale from here on
+        s->stale_lo = std::min(s->stale_lo, op.g_new);
+        s->stale_hi = std::max(s->stale_hi, op.g_new);
         if (n_written[op.rslot] >= TKV_KPOOL) {
-            s->flush_tags = true; // the cached copies of the store are stale all the same
             continue;
         }
         for (int il = 0; il < s->n_layers; ++il) {
@@ -827,14 +841,19 @@ static void tkv_pre_graph(tkv_state * s) {
             CUDA_CHECK(cudaMemcpy(s->v_dev + ring0*gv, src + gk, gv, cudaMemcpyHostToDevice));
         }
         s->n_loads++;
-        // a group that comes back to the ring is rewritten: the cached copies of the store are stale from here on
-        s->flush_tags = true;
     }
+    const int64_t n_tags = (int64_t) s->n_layers*(s->n_pcache/TKV_KPOOL);
     if (s->flush_tags) {
-        s->flush_tags = false;
-        CUDA_CHECK(cudaMemset(s->dtag_dev, 0xff, (size_t) s->n_layers*(s->n_pcache/TKV_KPOOL)*sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(s->dtag_dev, 0xff, n_tags*sizeof(int32_t)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    } else if (s->stale_hi >= 0) {
+        tkv_untag_kernel<<<(n_tags + 255)/256, 256>>>(s->dtag_dev, n_tags, s->stale_lo, s->stale_hi);
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
     }
+    s->flush_tags = false;
+    s->stale_lo   = INT32_MAX;
+    s->stale_hi   = -1;
 
     if (!s->ring_ops.empty()) {
         CUDA_CHECK(cudaMemcpy(s->ring_owner_dev, s->ring_owner.data(), s->n_ring*sizeof(int32_t), cudaMemcpyHostToDevice));
@@ -872,7 +891,7 @@ static __global__ void tkv_fill_kernel(
         const int32_t * top_k, const float * score, const int32_t * ring_owner, const int32_t * tag, uint32_t * use,
         const int64_t n_kv, const int64_t sd1, const int64_t n_extra, const int64_t se0, const int64_t se1,
         const int64_t ring_base, const int64_t n_ring_cells, const bool vec,
-        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets,
+        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
         const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1) {
     const int64_t i1 = blockIdx.x;
     half * dst_row = dst + i1*sd1;
@@ -905,7 +924,7 @@ static __global__ void tkv_fill_kernel(
             if (ring_owner[p % n_ring] == p) {
                 continue;
             }
-            const int base = (p % n_sets)*TKV_WAYS;
+            const int base = ((p >> set_shift) % n_sets)*TKV_WAYS;
 #pragma unroll
             for (int w = 0; w < TKV_WAYS; ++w) {
                 if (tag[base + w] == p) {
@@ -932,7 +951,7 @@ static __global__ void tkv_claim_kernel(
         int32_t * tag, uint32_t * use, int32_t * work,
         const int32_t * ram_slot, uint8_t * ram_ref, int32_t * dmiss,
         int32_t * status,
-        const int n_top, const int64_t n_all, const int64_t n_pick, const int n_ring, const int n_sets,
+        const int n_top, const int64_t n_all, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
         const int64_t cache_base, const int64_t spill_base, const int64_t spill_groups,
         const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1) {
     const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
@@ -953,7 +972,7 @@ static __global__ void tkv_claim_kernel(
     const uint32_t epoch = (uint32_t) cnt[1];
     long long c0 = -1;
     bool hit = false;
-    const int base = n_sets > 0 ? (p % n_sets)*TKV_WAYS : 0;
+    const int base = n_sets > 0 ? ((p >> set_shift) % n_sets)*TKV_WAYS : 0;
     if (n_sets > 0) {
 #pragma unroll
         for (int w = 0; w < TKV_WAYS; ++w) {
@@ -1045,7 +1064,7 @@ static __global__ void tkv_mark_kernel(
         const int32_t * top_k, const float * score, const int32_t * ring_owner, const int32_t * slot_of, int32_t * cnt,
         const int32_t * tag,
         int32_t * status, half * dst,
-        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets,
+        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
         const int64_t ring_base, const int64_t cache_base, const int64_t spill_base, const int64_t n_kv, const int il,
         const int64_t sd1, const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1) {
     const int r = blockIdx.x;
@@ -1072,7 +1091,7 @@ static __global__ void tkv_mark_kernel(
             c0 = ring_base + (int64_t) rs*TKV_KPOOL;
         } else {
             if (n_sets > 0) {
-                const int base = (p % n_sets)*TKV_WAYS;
+                const int base = ((p >> set_shift) % n_sets)*TKV_WAYS;
 #pragma unroll
                 for (int w = 0; w < TKV_WAYS; ++w) {
                     if (tag[base + w] == p) {
@@ -1119,7 +1138,10 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // every ubatch addresses a prefix of the region of its layer
     const bool local = true;
     const bool dec   = n_kv == s->n_dec;
-    GGML_ASSERT(dec || (n_kv >= s->spill_base && n_kv <= s->n_region));
+    // a larger ubatch addresses a prefix of the cache sized to the context: while every group outside the ring has
+    // a way of its own (n_sets >= groups/4), nothing spills
+    const int64_t n_pc = dec ? s->n_cache : std::min<int64_t>(s->n_pcache, n_kv - s->cache_base - TKV_SPILL_MIN);
+    GGML_ASSERT(dec || (n_pc >= s->n_cache && n_pc % (TKV_KPOOL*TKV_WAYS) == 0 && n_kv <= s->n_region));
     GGML_ASSERT(ggml_is_contiguous(top_k));
     GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1);
 
@@ -1143,9 +1165,12 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     char * v_dst = s->v_dev + (local ? region*s->row_v : 0);
     const int64_t ring_base    = local ? 0 : region;
     const int64_t cache_base   = s->cache_base;
-    const int64_t spill_base   = dec ? s->n_ring_cells : s->spill_base;
-    const int64_t spill_groups = dec ? TKV_R_MAX*TKV_TOP_MAX : (n_kv - s->spill_base)/TKV_KPOOL;
-    const int     n_sets       = (int) ((dec ? s->n_cache : s->n_pcache)/TKV_KPOOL/TKV_WAYS);
+    const int64_t spill_base   = dec ? s->n_ring_cells : cache_base + n_pc;
+    const int64_t spill_groups = dec ? TKV_R_MAX*TKV_TOP_MAX : (n_kv - spill_base)/TKV_KPOOL;
+    const int     n_sets       = (int) (n_pc/TKV_KPOOL/TKV_WAYS);
+    // while the context fits in the cache, a larger ubatch puts four neighbouring groups in a set: the set of a group
+    // stays the same as the cache prefix grows, and no two groups compete for a way. A full cache spreads them
+    const int     set_shift    = !dec && n_pc < s->n_pcache ? 2 : 0;
     int32_t *  tag = s->dtag_dev + il*(s->n_pcache/TKV_KPOOL);
     uint32_t * use = s->duse_dev + il*(s->n_pcache/TKV_KPOOL);
 
@@ -1175,7 +1200,7 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             (const int32_t *) top_k->data, score_d, s->ring_owner_dev, tag, use,
             n_kv, dst->nb[1]/sh, extra ? extra->ne[0] : 0, extra ? extra->nb[0]/si : 0, extra ? extra->nb[1]/si : 0,
             ring_base, s->n_ring_cells, vec,
-            (int) n_top, s->n_groups, s->n_ring, n_sets, sk0, sk1, ss0, ss1);
+            (int) n_top, s->n_groups, s->n_ring, n_sets, set_shift, sk0, sk1, ss0, ss1);
     CUDA_CHECK(cudaGetLastError());
 
     kp_lap(0);
@@ -1185,7 +1210,7 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             tag, use, s->work_dev,
             s->disk ? s->ram_slot + (size_t) il*s->n_groups : nullptr, s->disk ? s->ram_ref + (size_t) il*s->n_pool : nullptr, s->dmiss,
             s->status,
-            (int) n_top, n_all, s->n_groups, s->n_ring, n_sets, cache_base, spill_base, spill_groups,
+            (int) n_top, n_all, s->n_groups, s->n_ring, n_sets, set_shift, cache_base, spill_base, spill_groups,
             sk0, sk1, ss0, ss1);
     CUDA_CHECK(cudaGetLastError());
 
@@ -1233,7 +1258,7 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             (const int32_t *) top_k->data, score_d, s->ring_owner_dev, s->slot_dev, s->cnt_dev,
             tag,
             s->status, (half *) dst->data,
-            (int) n_top, s->n_groups, s->n_ring, n_sets, ring_base, cache_base, spill_base, n_kv, il,
+            (int) n_top, s->n_groups, s->n_ring, n_sets, set_shift, ring_base, cache_base, spill_base, n_kv, il,
             dst->nb[1]/sh, sk0, sk1, ss0, ss1);
     CUDA_CHECK(cudaGetLastError());
     kp_lap(3);
