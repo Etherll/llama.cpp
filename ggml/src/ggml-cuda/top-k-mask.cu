@@ -158,6 +158,7 @@ static void ggml_cuda_op_top_k_mask_base(ggml_backend_cuda_context & ctx, ggml_t
 
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -297,6 +298,15 @@ struct tkv_state {
 
     char * cold      = nullptr; // pinned, mapped: [layer][group] -> K rows | V rows
     size_t cold_size = 0;
+    size_t cold_stride = 0;     // bytes per layer
+    // without the file tier the store is reserved for the whole context and pinned in chunks as the cells fill up:
+    // pinned memory cannot be reclaimed, and idle pinned memory is what weights on the CPU would page through
+    bool    lazy     = false;
+    size_t  commit   = 0;       // bytes per layer pinned so far
+    size_t  chunk    = 0;       // unit of pinning, a multiple of a group: copies of a run of groups stop at its end
+    int64_t chunk_groups = 0;
+    int64_t g_hi     = -1;      // highest group written
+    std::vector<void *> pinned;
 
     int32_t *  status    = nullptr; // mapped
     uint32_t * mark_dev  = nullptr; // [n_groups] epoch of the last claim
@@ -311,11 +321,53 @@ struct tkv_state {
     uint64_t stat_every = 0;
 
     // a slot of host memory; without the file tier the slot of a group is the group
-    char * cold_ptr(int il, int64_t slot) const { return cold + ((size_t) il*n_pool + slot)*group_bytes; }
+    char * cold_ptr(int il, int64_t slot) const { return cold + (size_t) il*cold_stride + (size_t) slot*group_bytes; }
 };
 
 // the caches by id - 1, a context of a draft model has its own
 static std::vector<tkv_state *> g_tkvs;
+
+// lazy store: pin the groups up to g, and one chunk beyond, as the picks of an indexer may run past the written cells
+static size_t tkv_round_up(size_t x, size_t n) { return (x + n - 1)/n*n; }
+
+// pin bytes [from, to) of every layer; returns the registrations, empty if one failed (those are undone)
+static std::vector<void *> tkv_pin(const tkv_state * s, size_t from, size_t to) {
+    std::vector<void *> regs;
+    for (int il = 0; il < s->n_layers; ++il) {
+        char * p = s->cold + (size_t) il*s->cold_stride + from;
+        const cudaError_t err = cudaHostRegister(p, to - from, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_ERROR("%s: cannot pin %.1f MiB of host memory for the KV store: %s\n", __func__,
+                    (double) s->n_layers*(to - from)/1048576.0, cudaGetErrorString(err));
+            for (void * q : regs) {
+                cudaHostUnregister(q);
+            }
+            return {};
+        }
+        regs.push_back(p);
+        void * dev = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&dev, p, 0));
+        GGML_ASSERT(dev == (void *) p && "TKV needs unified addressing");
+    }
+    return regs;
+}
+
+static bool tkv_commit(tkv_state * s, int64_t g) {
+    // the stride is whole chunks of address space, only the bytes of the store are pinned
+    const size_t cap  = tkv_round_up((size_t) s->n_pool*s->group_bytes, 4096);
+    const size_t want = std::min(cap, tkv_round_up((size_t) (g + 1 + 4096)*s->group_bytes, s->chunk));
+    if (want > s->commit) {
+        std::vector<void *> regs = tkv_pin(s, s->commit, want);
+        if (regs.empty()) {
+            return false;
+        }
+        s->pinned.insert(s->pinned.end(), regs.begin(), regs.end());
+        s->commit = want;
+    }
+    GGML_LOG_DEBUG("%s: tiered KV: %.1f MiB of host memory pinned\n", __func__, (double) s->n_layers*s->commit/1048576.0);
+    return true;
+}
 
 static void * tkv_create(ggml_tkv_params * p) {
     GGML_ASSERT(p->n_ring % TKV_KPOOL == 0 && p->n_scratch % TKV_KPOOL == 0);
@@ -358,8 +410,36 @@ static void * tkv_create(ggml_tkv_params * p) {
 
     s->n_pool = p->n_ram > 0 && p->n_ram < s->n_groups ? std::max<int64_t>(p->n_ram, 4*s->n_ring) : s->n_groups;
     s->disk   = s->n_pool < s->n_groups;
-    s->cold_size = (size_t) s->n_layers*s->n_pool*s->group_bytes;
-    {
+    const char * env_lazy = getenv("LLAMA_TKV_LAZY");
+    s->lazy = !s->disk && !(env_lazy && atoi(env_lazy) == 0);
+    if (s->lazy) {
+        // a chunk holds whole groups and whole pages, then a group never spans two registrations
+        const auto lcm = [](size_t a, size_t b) { size_t x = a, y = b; while (y) { const size_t t = x % y; x = y; y = t; } return a/x*b; };
+        s->chunk  = lcm(s->group_bytes, 4096);
+        s->chunk *= std::max<size_t>(1, (32u << 20)/s->chunk);
+        s->chunk_groups  = (int64_t) (s->chunk/s->group_bytes);
+        s->cold_stride   = tkv_round_up((size_t) s->n_pool*s->group_bytes, s->chunk);
+        s->cold_size     = (size_t) s->n_layers*s->cold_stride;
+        void * p = mmap(nullptr, s->cold_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {
+            GGML_LOG_ERROR("%s: cannot reserve %.1f MiB of address space for the KV store\n", __func__, s->cold_size/1048576.0);
+            delete s;
+            return nullptr;
+        }
+        s->cold = (char *) p;
+        // faulting in huge pages can stall on compaction for seconds per GiB when memory is tight
+        madvise(s->cold, s->cold_size, MADV_NOHUGEPAGE);
+        if (!tkv_commit(s, -1)) {
+            for (void * q : s->pinned) {
+                cudaHostUnregister(q);
+            }
+            munmap(s->cold, s->cold_size);
+            delete s;
+            return nullptr;
+        }
+    } else {
+        s->cold_stride = (size_t) s->n_pool*s->group_bytes;
+        s->cold_size   = (size_t) s->n_layers*s->cold_stride;
         const cudaError_t err = cudaHostAlloc((void **) &s->cold, s->cold_size, cudaHostAllocMapped);
         if (err != cudaSuccess) {
             GGML_LOG_ERROR("%s: cannot pin %.1f MiB of host memory for the KV store: %s\n", __func__, s->cold_size/1048576.0, cudaGetErrorString(err));
@@ -440,8 +520,8 @@ static void * tkv_create(ggml_tkv_params * p) {
     const char * e = getenv("LLAMA_TKV_STATS");
     s->stat_every = e ? (uint64_t) atoll(e) : 0;
 
-    GGML_LOG_INFO("%s: tiered KV: %d layers, %lld cells in %.1f MiB of pinned host memory; device: %lld ring cells per layer + %lld scratch cells "
-            "(%.1f MiB), decode window %lld cells\n", __func__, s->n_layers, (long long) s->n_cells, s->cold_size/1048576.0,
+    GGML_LOG_INFO("%s: tiered KV: %d layers, %lld cells in %.1f MiB of %shost memory; device: %lld ring cells per layer + %lld scratch cells "
+            "(%.1f MiB), decode window %lld cells\n", __func__, s->n_layers, (long long) s->n_cells, (double) s->n_layers*s->n_pool*s->group_bytes/1048576.0, s->lazy ? "lazily pinned " : "pinned ",
             (long long) s->n_ring_cells, (long long) s->n_scratch, s->n_total*(s->row_k + s->row_v)/1048576.0, (long long) s->n_dec);
 
     size_t slot = 0;
@@ -491,7 +571,14 @@ static void tkv_destroy(void * h) {
     cudaFree(s->puse_dev);
     cudaFreeHost(s->status);
     cudaFree(s->ring_owner_dev);
-    cudaFreeHost(s->cold);
+    if (s->lazy) {
+        for (void * q : s->pinned) {
+            cudaHostUnregister(q);
+        }
+        munmap(s->cold, s->cold_size);
+    } else {
+        cudaFreeHost(s->cold);
+    }
     if (s->disk) {
         cudaFreeHost(s->ram_slot);
         cudaFreeHost(s->ram_ref);
@@ -539,6 +626,7 @@ static int64_t tkv_map_write(void * h, int64_t cell) {
     const int32_t g  = (int32_t) (cell/TKV_KPOOL);
     const int32_t rs = g % s->n_ring;
 
+    s->g_hi = std::max<int64_t>(s->g_hi, g);
     if (s->ring_owner[rs] != g) {
         s->ring_ops.push_back({ rs, s->ring_owner[rs], g, s->cold_valid[g] != 0 });
         s->ring_owner[rs] = g;
@@ -623,6 +711,10 @@ static void tkv_pre_graph(tkv_state * s) {
     // the previous graph may still run (prefill), it reads the published ring owners and the host store
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    if (s->lazy && !tkv_commit(s, s->g_hi)) {
+        GGML_ABORT("TKV: out of host memory for the KV store, lower -c or use the file tier (LLAMA_TKV_RAM_MB)");
+    }
+
     if (s->status[TKV_ST_OVERFLOW] != 0) {
         GGML_ABORT("TKV: the spill area (%lld cells) was too small for a ubatch, raise LLAMA_TKV_SCRATCH or lower -ub", (long long) s->n_scratch);
     }
@@ -665,7 +757,7 @@ static void tkv_pre_graph(tkv_state * s) {
             // runs of consecutive groups are strided copies straight into the host store
             for (int32_t i0 = 0; i0 < n; ) {
                 int32_t i1 = i0 + 1;
-                while (i1 < n && owners[i1] == owners[i1 - 1] + 1) {
+                while (i1 < n && owners[i1] == owners[i1 - 1] + 1 && !(s->lazy && owners[i1] % s->chunk_groups == 0)) {
                     ++i1;
                 }
                 for (int il = 0; il < s->n_layers && s->disk; ++il) {
@@ -1140,12 +1232,174 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     return true;
 }
 
+// file tier: the groups [g0, g0 + n) of a layer, in one read. The file holds the latest copy of every group that
+// left the ring (a flush writes the file and host memory)
+static void tkv_disk_read_run(const tkv_state * s, int il, int64_t g0, int64_t n, char * dst) {
+    const int64_t off = ((int64_t) il*s->n_groups + g0)*(int64_t) s->group_bytes;
+    const int64_t len = n*(int64_t) s->group_bytes;
+    const int     fd  = s->direct ? s->fd_r : s->fd_w;
+    const int64_t a0  = s->direct ? off & ~4095LL : off;
+    const int64_t al  = s->direct ? GGML_PAD(off + len - a0, 4096) : len;
+    char * buf = s->direct ? (char *) aligned_alloc(4096, al) : dst;
+    for (int64_t done = 0; done < al; ) {
+        const ssize_t r = pread(fd, buf + done, al - done, a0 + done);
+        GGML_ASSERT(r > 0 && "TKV: short read of the KV file");
+        done += r;
+    }
+    if (s->direct) {
+        memcpy(dst, buf + (off - a0), len);
+        free(buf);
+    }
+}
+
+static void tkv_read_rows(void * h, int il, int64_t c0, int64_t n, void * dk, void * dv) {
+    auto * s = (tkv_state *) h;
+    GGML_ASSERT(il >= 0 && il < s->n_layers && c0 >= 0 && c0 + n <= s->n_cells);
+    if (n <= 0) {
+        return;
+    }
+    if (s->dirty) {
+        tkv_pre_graph(s); // a seat of the ring is pending
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const size_t gk = TKV_KPOOL*s->row_k;
+    const size_t gv = TKV_KPOOL*s->row_v;
+    const size_t ring0 = (size_t) il*s->n_region/TKV_KPOOL; // in groups
+    const int64_t ga = c0/TKV_KPOOL;
+    const int64_t gz = (c0 + n - 1)/TKV_KPOOL;
+    std::vector<char> ring_k, ring_v; // the layer's ring, copied once if a group lives there
+    std::vector<char> filebuf;        // file tier: the groups of the range
+    if (s->disk) {
+        filebuf.resize((gz - ga + 1)*s->group_bytes);
+        tkv_disk_read_run(s, il, ga, gz - ga + 1, filebuf.data());
+    }
+    for (int64_t c = c0; c < c0 + n; ) {
+        const int64_t g  = c/TKV_KPOOL;
+        const int64_t j0 = c%TKV_KPOOL;
+        const int64_t m  = std::min<int64_t>(TKV_KPOOL - j0, c0 + n - c);
+        char * ok = (char *) dk + (size_t) (c - c0)*s->row_k;
+        char * ov = (char *) dv + (size_t) (c - c0)*s->row_v;
+        const int32_t rs = (int32_t) (g % s->n_ring);
+        if (s->ring_owner[rs] == g) {
+            if (ring_k.empty()) {
+                ring_k.resize(s->n_ring*gk);
+                ring_v.resize(s->n_ring*gv);
+                CUDA_CHECK(cudaMemcpy(ring_k.data(), s->k_dev + ring0*gk, ring_k.size(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ring_v.data(), s->v_dev + ring0*gv, ring_v.size(), cudaMemcpyDeviceToHost));
+            }
+            memcpy(ok, ring_k.data() + rs*gk + j0*s->row_k, m*s->row_k);
+            memcpy(ov, ring_v.data() + rs*gv + j0*s->row_v, m*s->row_v);
+        } else if (s->cold_valid[g]) {
+            const char * src = s->disk ? filebuf.data() + (g - ga)*s->group_bytes : s->cold_ptr(il, g);
+            memcpy(ok, src      + j0*s->row_k, m*s->row_k);
+            memcpy(ov, src + gk + j0*s->row_v, m*s->row_v);
+        } else {
+            memset(ok, 0, m*s->row_k);
+            memset(ov, 0, m*s->row_v);
+        }
+        c += m;
+    }
+}
+
+// cold_valid of the restored groups is set by tkv_seat, once every layer holds them
+static bool tkv_write_rows(void * h, int il, int64_t c0, int64_t n, const void * sk, const void * sv) {
+    auto * s = (tkv_state *) h;
+    GGML_ASSERT(il >= 0 && il < s->n_layers && c0 >= 0 && c0 + n <= s->n_cells);
+    if (n <= 0) {
+        return true;
+    }
+    if (s->dirty) {
+        tkv_pre_graph(s);
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const int64_t ga = c0/TKV_KPOOL;
+    const int64_t gz = (c0 + n - 1)/TKV_KPOOL;
+    s->g_hi = std::max<int64_t>(s->g_hi, gz);
+    if (s->lazy && !tkv_commit(s, s->g_hi)) {
+        return false;
+    }
+    const size_t gk = TKV_KPOOL*s->row_k;
+    const size_t gv = TKV_KPOOL*s->row_v;
+    const size_t ring0 = (size_t) il*s->n_region/TKV_KPOOL;
+    std::vector<char> filebuf; // file tier: the groups of the range, patched and written back in one go
+    if (s->disk) {
+        filebuf.resize((gz - ga + 1)*s->group_bytes);
+        tkv_disk_read_run(s, il, ga, gz - ga + 1, filebuf.data());
+    }
+    for (int64_t c = c0; c < c0 + n; ) {
+        const int64_t g  = c/TKV_KPOOL;
+        const int64_t j0 = c%TKV_KPOOL;
+        const int64_t m  = std::min<int64_t>(TKV_KPOOL - j0, c0 + n - c);
+        const char * ik = (const char *) sk + (size_t) (c - c0)*s->row_k;
+        const char * iv = (const char *) sv + (size_t) (c - c0)*s->row_v;
+        const int32_t rs = (int32_t) (g % s->n_ring);
+        if (s->ring_owner[rs] == g) {
+            // the ring holds the group: write there, the flush brings it to the store
+            CUDA_CHECK(cudaMemcpy(s->k_dev + (ring0 + rs)*gk + j0*s->row_k, ik, m*s->row_k, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(s->v_dev + (ring0 + rs)*gv + j0*s->row_v, iv, m*s->row_v, cudaMemcpyHostToDevice));
+            s->ring_dirty[rs] = 1;
+        } else {
+            char * dst = s->disk ? filebuf.data() + (g - ga)*s->group_bytes : s->cold_ptr(il, g);
+            memcpy(dst      + j0*s->row_k, ik, m*s->row_k);
+            memcpy(dst + gk + j0*s->row_v, iv, m*s->row_v);
+        }
+        c += m;
+    }
+    if (s->disk) {
+        const off_t off = (off_t) (((size_t) il*s->n_groups + ga)*s->group_bytes);
+        for (size_t done = 0; done < filebuf.size(); ) {
+            const ssize_t w = pwrite(s->fd_w, filebuf.data() + done, filebuf.size() - done, off + (off_t) done);
+            GGML_ASSERT(w > 0 && "TKV: cannot write the KV file");
+            done += (size_t) w;
+        }
+        // host memory keeps its copies current; a group new to the store is only in the file
+        for (int64_t g = ga; g <= gz; ++g) {
+            if (s->ring_owner[g % s->n_ring] == g) {
+                continue;
+            }
+            const int32_t slot = s->ram_slot[(size_t) il*s->n_groups + g];
+            if (slot >= 0) {
+                memcpy(s->cold_ptr(il, slot), filebuf.data() + (g - ga)*s->group_bytes, s->group_bytes);
+            } else if (!s->cold_valid[g]) {
+                s->n_disk_only++;
+            }
+        }
+    }
+    // copies of the old rows may sit in the device cache
+    s->flush_tags = true;
+    return true;
+}
+
+static void tkv_seat(void * h, int64_t c0, int64_t c1) {
+    auto * s = (tkv_state *) h;
+    if (c1 <= c0) {
+        return;
+    }
+    const int64_t g1 = (c1 - 1)/TKV_KPOOL;
+    for (int64_t g = c0/TKV_KPOOL; g <= g1; ++g) {
+        s->cold_valid[g] = 1;
+    }
+    const int64_t g0 = std::max<int64_t>(c0/TKV_KPOOL, g1 - s->n_ring + 1);
+    for (int64_t g = g0; g <= g1; ++g) {
+        const int32_t rs = (int32_t) (g % s->n_ring);
+        if (s->ring_owner[rs] != g) {
+            // the next graph (or state call) flushes the old owner and loads the group, as for a write
+            s->ring_ops.push_back({ rs, s->ring_owner[rs], (int32_t) g, s->cold_valid[g] != 0 });
+            s->ring_owner[rs] = (int32_t) g;
+        }
+    }
+    s->dirty = true;
+}
+
 static const ggml_tkv_api g_tkv_api = {
     /* .create      = */ tkv_create,
     /* .destroy     = */ tkv_destroy,
     /* .map_write   = */ tkv_map_write,
     /* .print_stats = */ tkv_print_stats,
     /* .take_peak   = */ tkv_take_peak,
+    /* .read_rows   = */ tkv_read_rows,
+    /* .write_rows  = */ tkv_write_rows,
+    /* .seat        = */ tkv_seat,
 };
 
 const void * ggml_cuda_tkv_get_api() {
