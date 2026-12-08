@@ -793,8 +793,23 @@ static void tkv_pre_graph(tkv_state * s) {
         }
     }
 
+    // a group that this ubatch writes whole needs nothing from the store
+    std::vector<uint8_t> n_written;
+    for (const auto & op : s->ring_ops) {
+        if (op.load && n_written.empty()) {
+            n_written.assign(s->n_ring, 0);
+            for (const int32_t rs : s->written_now) {
+                n_written[rs]++;
+            }
+            break;
+        }
+    }
     for (const auto & op : s->ring_ops) {
         if (!op.load) {
+            continue;
+        }
+        if (n_written[op.rslot] >= TKV_KPOOL) {
+            s->flush_tags = true; // the cached copies of the store are stale all the same
             continue;
         }
         for (int il = 0; il < s->n_layers; ++il) {
