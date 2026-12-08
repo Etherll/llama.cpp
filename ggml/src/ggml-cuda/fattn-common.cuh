@@ -1079,8 +1079,10 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// bits: scratch of (n_queries/ncols1 rounded up)*mask->ne[3]*(mask->ne[0]/32 rounded up) words, or nullptr
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint32_t * bits, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
+        cudaStream_t stream);
 
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
@@ -1439,9 +1441,11 @@ void launch_fattn(
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
-        // and room for the union of the lists (one entry per cell)
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + K->ne[1]);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        // and room for the union of the lists (one entry per cell) and for a bitmap of the selected cells of each list
+        const size_t n_words = (mask->ne[0] + 31)/32;
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + K->ne[1] + n_lists*n_words);
+        uint32_t * bits = (uint32_t *) (KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists + K->ne[1]);
+        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, bits, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
     // rows that need an f16 copy: with kv_rows or a sparse index list the kernel reads only the listed rows and row 0 (for padding)
