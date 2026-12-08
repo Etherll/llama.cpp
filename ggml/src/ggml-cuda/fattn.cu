@@ -103,16 +103,132 @@ static __global__ void flash_attn_mask_to_sparse_indices(
     // the dependent grid reads indices, signal once the row is complete
     ggml_cuda_pdl_lc();
 }
+
+#if !defined(GGML_USE_HIP)
+// the same lists in two passes that use the whole GPU: pass 1 marks the columns each group of ncols1 queries can see
+// in a bitmap (one word per 32 columns), pass 2 compacts the bitmap of a group into its list, in column order
+template <int ncols1, bool oob>
+static __global__ void flash_attn_mask_to_sparse_bits(
+        const half * mask_ptr, uint32_t * bits_ptr, const int ne30, const int n_words, const int n_queries,
+        const int64_t s31, const int64_t s33) {
+    ggml_cuda_pdl_sync();
+
+    const int sequence = blockIdx.z;
+    const int group    = blockIdx.y;
+    const int i        = blockIdx.x*blockDim.x + threadIdx.x;
+
+    const int q0 = group*ncols1;
+    const int q1 = min(q0 + ncols1, n_queries);
+    const half * mask = mask_ptr + sequence*s33 + q0*s31;
+
+    bool selected = false;
+    if (i < ne30) {
+#pragma unroll
+        for (int q = 0; q < ncols1; ++q) {
+            selected |= (!oob || q < q1 - q0) && isfinite(__half2float(mask[q*s31 + i]));
+        }
+    }
+    const uint32_t word = __ballot_sync(0xffffffff, selected);
+    if (threadIdx.x % 32 == 0 && i/32 < n_words) {
+        bits_ptr[(int64_t(sequence)*gridDim.y + group)*n_words + i/32] = word;
+    }
+    ggml_cuda_pdl_lc();
+}
+
+__launch_bounds__(256, 1)
+static __global__ void flash_attn_sparse_bits_to_indices(
+        const uint32_t * bits_ptr, int32_t * indices_ptr, int32_t * counts_ptr, const int n_words, const int n_kv_max) {
+    ggml_cuda_pdl_sync();
+
+    const int tid  = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int64_t list = int64_t(blockIdx.y)*gridDim.x + blockIdx.x;
+    const uint32_t * bits = bits_ptr + list*n_words;
+    int32_t * indices = indices_ptr + list*n_kv_max;
+
+    __shared__ int warp_sums[256/32];
+    __shared__ int row_count;
+    if (tid == 0) {
+        row_count = 0;
+    }
+    __syncthreads();
+
+    for (int w0 = 0; w0 < n_words; w0 += blockDim.x) {
+        const int w = w0 + tid;
+        const uint32_t word = w < n_words ? bits[w] : 0;
+        const int n = __popc(word);
+        // exclusive scan of n over the block
+        int incl = n;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int t = __shfl_up_sync(0xffffffff, incl, off);
+            if (lane >= off) {
+                incl += t;
+            }
+        }
+        if (lane == 31) {
+            warp_sums[warp] = incl;
+        }
+        __syncthreads();
+        int base = row_count;
+        for (int iw = 0; iw < warp; ++iw) {
+            base += warp_sums[iw];
+        }
+        int dst = base + incl - n;
+        uint32_t rest = word;
+        while (rest != 0 && dst < n_kv_max) {
+            const int b = __ffs(rest) - 1;
+            indices[dst++] = w*32 + b;
+            rest &= rest - 1;
+        }
+        __syncthreads();
+        if (tid == blockDim.x - 1) {
+            row_count = base + incl;
+        }
+        __syncthreads();
+    }
+
+    const int count = min(row_count, n_kv_max);
+    for (int i = count + tid; i < n_kv_max; i += blockDim.x) {
+        indices[i] = -1;
+    }
+    if (tid == 0) {
+        counts_ptr[list] = count;
+    }
+    __syncthreads();
+    ggml_cuda_pdl_lc();
+}
+#endif // !defined(GGML_USE_HIP)
 #endif // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_flash_attn_ext_compact_mask(
-        const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream) {
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint32_t * bits, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
+        cudaStream_t stream) {
 #ifdef GGML_USE_MUSA
-    GGML_UNUSED_VARS(mask, indices, counts, n_queries, ncols1, n_kv_max, stream);
+    GGML_UNUSED_VARS(mask, indices, counts, bits, n_queries, ncols1, n_kv_max, stream);
     GGML_ABORT("sparse flash attention is not supported on MUSA");
 #else
     const int64_t s31 = mask->nb[1] / sizeof(half);
     const int64_t s33 = mask->nb[3] / sizeof(half);
+#if !defined(GGML_USE_HIP)
+    if (bits != nullptr) {
+        GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+        const int ne30    = int(mask->ne[0]);
+        const int n_words = (ne30 + 31)/32;
+        const int n_groups = (n_queries + ncols1 - 1)/ncols1;
+        const auto kernel_bits = ncols1 == 1       ? flash_attn_mask_to_sparse_bits<1, false> :
+                                 n_queries % 8 != 0 ? flash_attn_mask_to_sparse_bits<8, true>  :
+                                                      flash_attn_mask_to_sparse_bits<8, false>;
+        const ggml_cuda_kernel_launch_params params_bits(dim3((ne30 + 255)/256, n_groups, mask->ne[3]), dim3(256, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(kernel_bits, params_bits, (const half *) mask->data, bits, ne30, n_words, n_queries, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+        const ggml_cuda_kernel_launch_params params_idx(dim3(n_groups, mask->ne[3], 1), dim3(256, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(flash_attn_sparse_bits_to_indices, params_idx, (const uint32_t *) bits, indices, counts, n_words, n_kv_max);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
     const dim3 blocks_num((n_queries + ncols1 - 1)/ncols1, mask->ne[3], 1);
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
