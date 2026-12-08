@@ -285,7 +285,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
         if (mem_idx) {
             mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
             // a restore that rewrites cells does it behind the pool layout's back
-            if (!sinfos_attn.empty()) {
+            // (the compact indexer cache restores the pooled rows as they were, with the cells at the same offset in
+            // their pools, and no longer has the token keys a re-pool would read)
+            if (!sinfos_attn.empty() && !mem_idx->idx_compact()) {
                 mem_idx_stale_set(seq_id, 0);
             }
         }

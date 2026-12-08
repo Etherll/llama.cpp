@@ -5,6 +5,7 @@
 // holds one small K and one small V tensor shared by all layers: a ring of the most recent cells per layer, followed
 // by a scratch area. Before each attention the selection kernel pulls the groups (4 cells) the indexer picked from the
 // host store into the scratch area by itself, deduplicated across the rows of the ubatch. Nothing waits on the host.
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -41,6 +42,13 @@ struct ggml_tkv_api {
     // most spill cells a prefill ubatch used since the last call, -1 without data
     // n_union: the most cells of distinct groups outside the ring that such a ubatch picked
     int     (*take_peak)(void * h, int * n_union);
+    // state save/restore: the K and V rows of the cells [cell0, cell0 + n) of a layer, wherever they live; the device
+    // must be idle. write_rows returns false when host memory for the store runs out
+    void    (*read_rows)(void * h, int il, int64_t cell0, int64_t n, void * k, void * v);
+    bool    (*write_rows)(void * h, int il, int64_t cell0, int64_t n, const void * k, const void * v);
+    // after a restore: the ring takes the newest groups of the cells [cell0, cell1), as the attention reads it as the
+    // most recent cells
+    void    (*seat)(void * h, int64_t cell0, int64_t cell1);
 };
 
 #ifdef __cplusplus

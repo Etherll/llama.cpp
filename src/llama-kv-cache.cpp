@@ -164,7 +164,8 @@ llama_kv_cache::llama_kv_cache(
                 kv_size_dev = n_kv_layers*region;
                 tkv_taken   = true;
             } else {
-                LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer and all of them on one GPU)\n", __func__);
+                LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer and all of them on one GPU; "
+                        "to save VRAM keep every layer on the GPU with -ngl 999 and move experts to the CPU with --n-cpu-moe N or -cmoe)\n", __func__);
             }
         }
     }
@@ -2902,9 +2903,144 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+// TKV: the tiered K/V cache and the compact indexer cache keep rows outside the cell layout of their tensors. Their
+// state is the rows of the cells in order, gathered from where they live, under a tag of the layout
+static const uint32_t TKV_STATE_TAG_KV  = 0x31564b54; // "TKV1"
+static const uint32_t TKV_STATE_TAG_IDX = 0x31584449; // "IDX1"
+static const int64_t  TKV_STATE_CHUNK   = 8192;
+
+void llama_kv_cache::state_write_data_tiered(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    const uint32_t tag     = tkv ? TKV_STATE_TAG_KV : TKV_STATE_TAG_IDX;
+    const uint32_t n_layer = layers.size();
+    const uint64_t row_k   = ggml_row_size(layers[0].k->type, layers[0].k->ne[0]);
+    const uint64_t row_v   = tkv ? ggml_row_size(layers[0].v->type, layers[0].v->ne[0]) : 0;
+    const uint32_t n_range = cr.data.size();
+    io.write(&tag,     sizeof(tag));
+    io.write(&n_layer, sizeof(n_layer));
+    io.write(&row_k,   sizeof(row_k));
+    io.write(&row_v,   sizeof(row_v));
+    io.write(&n_range, sizeof(n_range));
+    for (const auto & r : cr.data) {
+        const uint32_t c01[2] = { r.first, r.second };
+        io.write(c01, sizeof(c01));
+    }
+
+    if (tkv) {
+        std::vector<uint8_t> bk(TKV_STATE_CHUNK*row_k), bv(TKV_STATE_CHUNK*row_v);
+        for (uint32_t li = 0; li < n_layer; ++li) {
+            for (const auto & r : cr.data) {
+                for (int64_t c = r.first; c < (int64_t) r.second; c += TKV_STATE_CHUNK) {
+                    const int64_t m = std::min<int64_t>(TKV_STATE_CHUNK, r.second - c);
+                    tkv_api->read_rows(tkv, (int) li, c, m, bk.data(), bv.data());
+                    io.write(bk.data(), m*row_k);
+                    io.write(bv.data(), m*row_v);
+                }
+            }
+        }
+        return;
+    }
+
+    // compact indexer cache: from a snapshot of each layer, the row of a cell is at idx_map_cell
+    std::vector<uint8_t> img;
+    for (uint32_t li = 0; li < n_layer; ++li) {
+        ggml_tensor * k = layers[li].k_stream[cr.strm];
+        GGML_ASSERT(ggml_row_size(k->type, k->ne[0]) == row_k);
+        img.resize(ggml_nbytes(k));
+        ggml_backend_tensor_get(k, img.data(), 0, img.size());
+        for (const auto & r : cr.data) {
+            for (int64_t c = r.first; c < (int64_t) r.second; ++c) {
+                io.write(img.data() + idx_map_cell(c)*row_k, row_k);
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::state_read_data_tiered(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+    uint32_t tag, n_layer, n_range;
+    uint64_t row_k, row_v;
+    io.read(&tag,     sizeof(tag));
+    io.read(&n_layer, sizeof(n_layer));
+    io.read(&row_k,   sizeof(row_k));
+    io.read(&row_v,   sizeof(row_v));
+    io.read(&n_range, sizeof(n_range));
+    const uint64_t row_k_want = ggml_row_size(layers[0].k->type, layers[0].k->ne[0]);
+    const uint64_t row_v_want = tkv ? ggml_row_size(layers[0].v->type, layers[0].v->ne[0]) : 0;
+    if (tag != (tkv ? TKV_STATE_TAG_KV : TKV_STATE_TAG_IDX) || n_layer != layers.size() || row_k != row_k_want || row_v != row_v_want) {
+        LLAMA_LOG_ERROR("%s: the state is not of a tiered cache with this layout\n", __func__);
+        return false;
+    }
+    std::vector<int64_t> src;
+    src.reserve(cell_count);
+    std::vector<std::pair<uint32_t, uint32_t>> ranges(n_range);
+    for (auto & r : ranges) {
+        uint32_t c01[2];
+        io.read(c01, sizeof(c01));
+        r = { c01[0], c01[1] };
+        for (uint32_t c = c01[0]; c < c01[1]; ++c) {
+            src.push_back(c);
+        }
+    }
+    const auto & dst = sinfo.idxs[0];
+    if (src.size() != cell_count || dst.size() != cell_count) {
+        LLAMA_LOG_ERROR("%s: the state holds %zu cells, %u expected\n", __func__, src.size(), cell_count);
+        return false;
+    }
+
+    if (tkv) {
+        std::vector<uint8_t> bk(TKV_STATE_CHUNK*row_k), bv(TKV_STATE_CHUNK*row_v);
+        for (uint32_t li = 0; li < n_layer; ++li) {
+            size_t i = 0;
+            for (const auto & r : ranges) {
+                for (int64_t c = r.first; c < (int64_t) r.second; c += TKV_STATE_CHUNK) {
+                    const int64_t m = std::min<int64_t>(TKV_STATE_CHUNK, r.second - c);
+                    io.read(bk.data(), m*row_k);
+                    io.read(bv.data(), m*row_v);
+                    // the destination cells, in runs
+                    for (int64_t j0 = 0; j0 < m; ) {
+                        int64_t j1 = j0 + 1;
+                        while (j1 < m && dst[i + j1] == dst[i + j1 - 1] + 1) {
+                            ++j1;
+                        }
+                        if (!tkv_api->write_rows(tkv, (int) li, dst[i + j0], j1 - j0, bk.data() + j0*row_k, bv.data() + j0*row_v)) {
+                            return false;
+                        }
+                        j0 = j1;
+                    }
+                    i += m;
+                }
+            }
+        }
+        const auto [d0, d1] = std::minmax_element(dst.begin(), dst.end());
+        tkv_api->seat(tkv, *d0, (int64_t) *d1 + 1);
+        return true;
+    }
+
+    // compact indexer cache: a group's pooled row only fits a group of the same cells
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        if (dst[i] % 4 != src[i] % 4) {
+            LLAMA_LOG_ERROR("%s: cell %u of the state would move to cell %u, the compact indexer cache needs the same offset in a group\n",
+                    __func__, (uint32_t) src[i], dst[i]);
+            return false;
+        }
+    }
+    // in cell order, so the newest rows of the ring win
+    std::vector<uint8_t> img;
+    for (uint32_t li = 0; li < n_layer; ++li) {
+        ggml_tensor * k = layers[li].k_stream[strm];
+        img.resize(ggml_nbytes(k));
+        ggml_backend_tensor_get(k, img.data(), 0, img.size());
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            io.read(img.data() + idx_map_cell(dst[i])*row_k, row_k);
+        }
+        ggml_backend_tensor_set(k, img.data(), 0, img.size());
+    }
+    return true;
+}
+
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     if (tkv != nullptr || idxc_ring > 0) {
-        throw std::runtime_error("TKV: saving the tiered KV cache is not implemented");
+        state_write_data_tiered(io, cr);
+        return;
     }
     const auto & cells = v_cells[cr.strm];
 
@@ -3186,7 +3322,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     if (tkv != nullptr || idxc_ring > 0) {
-        throw std::runtime_error("TKV: restoring the tiered KV cache is not implemented");
+        return state_read_data_tiered(io, strm, cell_count, sinfo);
     }
     auto & cells = v_cells[strm];
 
@@ -3395,7 +3531,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     seq_rm(seq_id, -1, -1);
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
-    if (sinfo.empty() || sinfo.size() == 0) {
+    // (tiered caches: the rows are not at their cells in the tensors, the selection never picks free cells)
+    if (sinfo.empty() || sinfo.size() == 0 || tkv != nullptr || idxc_ring > 0) {
         return;
     }
 
