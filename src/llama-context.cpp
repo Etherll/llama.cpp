@@ -2073,6 +2073,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     const int64_t tp3 = tkv_prof ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (tkv_prof && ubatch.n_tokens > 4 && !is_draft) {
+        // larger ubatches: the same split, the compute call includes the wait for the previous graph
+        static int64_t pp_apply = 0, pp_graph = 0, pp_inputs = 0, pp_compute = 0, pp_outside = 0, pp_last = 0, pp_n = 0;
+        const int64_t tp4 = ggml_time_us();
+        pp_apply += tp1 - tp0; pp_graph += tp2 - tp1; pp_inputs += tp3 - tp2; pp_compute += tp4 - tp3;
+        if (pp_last) {
+            pp_outside += tp0 - pp_last;
+        }
+        pp_last = tp4;
+        if (++pp_n % 64 == 0) {
+            fprintf(stderr, "TKV ubatch (%u tokens): apply %.1f us, graph %.1f us, inputs %.1f us, compute %.1f us, outside %.1f us\n", ubatch.n_tokens,
+                    pp_apply/64.0, pp_graph/64.0, pp_inputs/64.0, pp_compute/64.0, pp_outside/64.0);
+            pp_apply = pp_graph = pp_inputs = pp_compute = pp_outside = 0;
+        }
+    }
     if (tkv_prof && ubatch.n_tokens <= 4 && !is_draft) {
         const int64_t tp4 = ggml_time_us();
         tp_apply += tp1 - tp0; tp_graph += tp2 - tp1; tp_inputs += tp3 - tp2; tp_compute += tp4 - tp3;

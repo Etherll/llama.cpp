@@ -318,7 +318,7 @@ struct tkv_state {
     // stats
     int64_t peak_groups = -1; // of prefill ubatches
     int64_t peak_union  = 0;
-    uint64_t n_steps = 0, n_pulled = 0, n_flush_groups = 0, n_loads = 0;
+    uint64_t n_steps = 0, n_pulled = 0, n_picked = 0, n_flush_groups = 0, n_loads = 0;
     int64_t  t_flush_us = 0, t_pre_us = 0;
     uint64_t stat_every = 0;
 
@@ -545,8 +545,8 @@ static void tkv_print_stats(void * h) {
     if (s == nullptr || s->n_steps == 0) {
         return;
     }
-    fprintf(stderr, "TKV: %llu ubatches, groups pulled from RAM per layer %.1f, host %.1f us/ubatch | ring: flushed %llu groups, loaded %llu, %.1f ms\n",
-            (unsigned long long) s->n_steps, (double) s->n_pulled/s->n_steps/s->n_layers, (double) s->t_pre_us/s->n_steps,
+    fprintf(stderr, "TKV: %llu ubatches, groups pulled from RAM per layer %.1f of %.1f picked outside the ring, host %.1f us/ubatch | ring: flushed %llu groups, loaded %llu, %.1f ms\n",
+            (unsigned long long) s->n_steps, (double) s->n_pulled/s->n_steps/s->n_layers, (double) s->n_picked/s->n_steps/s->n_layers, (double) s->t_pre_us/s->n_steps,
             (unsigned long long) s->n_flush_groups, (unsigned long long) s->n_loads, s->t_flush_us/1e3);
     if (s->disk && s->n_disk_steps > 0) {
         fprintf(stderr, "TKV: file tier: %.1f reads per mask op, %.1f us per mask op, %lld groups only in the file\n",
@@ -554,7 +554,7 @@ static void tkv_print_stats(void * h) {
         s->n_disk_reads = s->n_disk_steps = 0;
         s->t_disk_us = 0;
     }
-    s->n_steps = s->n_pulled = 0;
+    s->n_steps = s->n_pulled = s->n_picked = 0;
     s->t_pre_us = 0;
 }
 
@@ -732,6 +732,7 @@ static void tkv_pre_graph(tkv_state * s) {
     }
     for (int il = 0; il < s->n_layers; ++il) {
         s->n_pulled += s->status[TKV_ST_PULLED + il];
+        s->n_picked += s->status[TKV_ST_UNION  + il];
         if (s->status[TKV_ST_ROWS] > TKV_R_MAX) {
             s->peak_groups = std::max<int64_t>(s->peak_groups, s->status[TKV_ST_SPILL + il]);
             s->peak_union  = std::max<int64_t>(s->peak_union,  s->status[TKV_ST_UNION + il]);
