@@ -754,7 +754,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            // an op that runs on an accelerator for a layer on the CPU is supported there: it follows a cache that
+            // lives on the accelerator (TKV places every tiered layer's cache on its GPU)
+            const bool fused_on_accel = device_fused && device_layer &&
+                ggml_backend_dev_type(device_layer)  == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                ggml_backend_dev_type(device_fused) != GGML_BACKEND_DEVICE_TYPE_CPU;
+
+            if (device_fused != device_layer && !fused_on_accel) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
