@@ -318,7 +318,7 @@ struct tkv_state {
     // stats
     int64_t peak_groups = -1; // of prefill ubatches
     int64_t peak_union  = 0;
-    uint64_t n_steps = 0, n_pulled = 0, n_picked = 0, n_flush_groups = 0, n_loads = 0;
+    uint64_t n_steps = 0, n_pulled = 0, n_picked = 0, n_flush_groups = 0, n_loads = 0, n_overflow = 0;
     int64_t  t_flush_us = 0, t_pre_us = 0;
     uint64_t stat_every = 0;
 
@@ -728,7 +728,15 @@ static void tkv_pre_graph(tkv_state * s) {
     }
 
     if (s->status[TKV_ST_OVERFLOW] != 0) {
-        GGML_ABORT("TKV: the spill area (%lld cells) was too small for a ubatch, raise LLAMA_TKV_SCRATCH or lower -ub", (long long) s->n_scratch);
+        // a ubatch picked more groups than the cache and the spill area hold: its rows left out the groups that found
+        // no room. Halve the next ubatches (the peak reads as a full spill area, see tkv_ub_limit)
+        s->status[TKV_ST_OVERFLOW] = 0;
+        s->peak_groups = std::max<int64_t>(s->peak_groups, s->n_scratch/TKV_KPOOL);
+        if (s->n_overflow++ % 64 == 0) {
+            GGML_LOG_WARN("TKV: the spill area (%lld cells) was too small for a ubatch (%llu times): some picks of its rows "
+                    "were left out, the next ubatches are smaller; LLAMA_TKV_SCRATCH raises it\n",
+                    (long long) s->n_scratch, (unsigned long long) s->n_overflow);
+        }
     }
     for (int il = 0; il < s->n_layers; ++il) {
         s->n_pulled += s->status[TKV_ST_PULLED + il];
