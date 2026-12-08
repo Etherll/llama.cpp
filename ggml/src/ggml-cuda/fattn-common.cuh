@@ -1333,6 +1333,37 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+// the union of the sparse index lists of the query tiles: rows[c] = c for a cell that some list holds
+static __global__ void flash_attn_sparse_rows_union(const int32_t * __restrict__ lists, const int64_t n, int32_t * __restrict__ rows) {
+    const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) {
+        const int32_t c = lists[i];
+        if (c >= 0) {
+            rows[c] = c;
+        }
+    }
+}
+
+// q8_0 cell rows of ne00 elements to f16, one warp per row: the rows c with rows[c] == c, and row 0 (for padding)
+static __global__ void flash_attn_q8_0_rows_to_f16(const char * __restrict__ src, half * __restrict__ dst, const int64_t ne00,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t c = (int64_t) blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    if (c >= n_rows || (c != 0 && rows[c] < 0)) {
+        return;
+    }
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int64_t nb = ne00/QK8_0;
+    const block_q8_0 * x = (const block_q8_0 *) (src + c*nb*sizeof(block_q8_0));
+    half2 * y = (half2 *) (dst + c*ne00);
+    // lane l converts the element pairs l, l + 32, ... of the row
+    for (int64_t j = lane; j < ne00/2; j += WARP_SIZE) {
+        const int64_t ib = (2*j)/QK8_0;
+        const int     iq = (2*j)%QK8_0;
+        const float   d  = __half2float(x[ib].d);
+        y[j] = __floats2half2_rn(d*x[ib].qs[iq], d*x[ib].qs[iq + 1]);
+    }
+}
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -1399,6 +1430,7 @@ void launch_fattn(
 
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
+    bool rows_is_union = false;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -1407,7 +1439,8 @@ void launch_fattn(
 
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+        // and room for the union of the lists (one entry per cell)
+        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + K->ne[1]);
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
@@ -1418,8 +1451,26 @@ void launch_fattn(
             ggml_cuda_fattn_kv_is_cell_rows(K) && ggml_cuda_fattn_kv_is_cell_rows(V)) {
         rows_f16   = KV_max.ptr;
         n_rows_f16 = int64_t(n_kv_max)*ntiles_x*mask->ne[3];
+        if (n_rows_f16 >= K->ne[1]) {
+            // the lists of the query tiles overlap and together are longer than the cache: convert each listed cell once
+            int32_t * rows_union = KV_max.ptr + size_t(n_kv_max)*ntiles_x*mask->ne[3] + size_t(ntiles_x)*mask->ne[3];
+            CUDA_CHECK(cudaMemsetAsync(rows_union, 0xff, K->ne[1]*sizeof(int32_t), main_stream));
+            flash_attn_sparse_rows_union<<<(n_rows_f16 + 255)/256, 256, 0, main_stream>>>(KV_max.ptr, n_rows_f16, rows_union);
+            CUDA_CHECK(cudaGetLastError());
+            rows_f16   = rows_union;
+            n_rows_f16 = K->ne[1];
+            rows_is_union = true;
+        }
     }
     bool sparse_rows_f16 = false;
+    // the union of the lists in cell order: q8_0 converts by row
+    auto q8_0_rows = [&](const ggml_tensor * t, half * t_f16) {
+        const int64_t ne00 = t->ne[0]*t->ne[2];
+        constexpr int rows_per_block = 8;
+        flash_attn_q8_0_rows_to_f16<<<(t->ne[1] + rows_per_block - 1)/rows_per_block, rows_per_block*WARP_SIZE, 0, main_stream>>>(
+            (const char *) t->data, t_f16, ne00, rows_f16, t->ne[1]);
+        CUDA_CHECK(cudaGetLastError());
+    };
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1431,7 +1482,10 @@ void launch_fattn(
             // with kv_rows the kernel reads only the listed rows and row 0 (for padding), so convert only those
             const to_fp16_rows_cuda_t to_fp16_rows = rows_f16 && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_cuda_fattn_get_to_fp16_rows(K->type) : nullptr;
-            if (to_fp16_rows) {
+            if (rows_is_union && K->type == GGML_TYPE_Q8_0 && to_fp16_rows && (K->ne[0]*K->ne[2]) % QK8_0 == 0) {
+                q8_0_rows(K, K_f16);
+                sparse_rows_f16 = true;
+            } else if (to_fp16_rows) {
                 to_fp16_rows(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows_f16, n_rows_f16, main_stream);
                 sparse_rows_f16 = use_sparse;
             } else {
@@ -1472,7 +1526,10 @@ void launch_fattn(
             if (ggml_is_contiguously_allocated(V)) {
                 const to_fp16_rows_cuda_t to_fp16_rows = rows_f16 && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_cuda_fattn_get_to_fp16_rows(V->type) : nullptr;
-                if (to_fp16_rows) {
+                if (rows_is_union && V->type == GGML_TYPE_Q8_0 && to_fp16_rows && (V->ne[0]*V->ne[2]) % QK8_0 == 0) {
+                    q8_0_rows(V, V_f16);
+                    sparse_rows_f16 = true;
+                } else if (to_fp16_rows) {
                     to_fp16_rows(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows_f16, n_rows_f16, main_stream);
                     sparse_rows_f16 = use_sparse;
                 } else {
