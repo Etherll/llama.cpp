@@ -531,6 +531,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_TOP_K_MASK:
+            // op_params[1] > 0: the mask of a tiered KV cache (ggml-tkv.h), built by the CUDA backend over the cache's
+            // device layout; the plain mask here would address cells instead
+            return ggml_get_op_params_i32(op, 1) == 0;
         case GGML_OP_FLASH_ATTN_EXT:
             // Q is read as F32 (a BF16 Q is not supported yet)
             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
