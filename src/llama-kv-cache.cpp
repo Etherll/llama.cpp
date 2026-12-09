@@ -125,7 +125,8 @@ llama_kv_cache::llama_kv_cache(
         }
         // one sequence: the mask op reads a pick as the group of the same index, which holds only while the cells of one
         // sequence are its positions in order; the spill area of a decode step holds 4 rows of 512 picks
-        if (tkv_on && !is_idx && !is_indexer && offload && !no_alloc && n_stream == 1 && !other && !v_trans && hparams.indexer_kpool == 4 &&
+        // a no_alloc cache (the --fit measurement) only reports the device memory the tier saves, see memory_breakdown()
+        if (tkv_on && !is_idx && !is_indexer && offload && n_stream == 1 && !other && !v_trans && hparams.indexer_kpool == 4 &&
                 n_seq_max == 1 && hparams.indexer_top_k <= 512*4) {
             bool all_qsa = true;
             ggml_backend_dev_t tkv_dev0 = nullptr;
@@ -190,7 +191,19 @@ llama_kv_cache::llama_kv_cache(
             const size_t tier_bytes  = (size_t) n_kv_layers*region *(row_k + row_v);
             const double plain_mib = plain_bytes/1048576.0;
             const double tier_mib  = tier_bytes /1048576.0;
-            if (all_qsa && rows_ok && n_kv_layers > 0 && plain_bytes <= tier_bytes) {
+            if (no_alloc) {
+                // the plain cache of the layers on the tier's GPU is measured there, the tier puts its regions there instead
+                size_t plain_dev = 0;
+                for (uint32_t il = 0; il < n_layer; il++) {
+                    if (hparams.has_kv(il) && (!filter || filter(il)) && model.dev_layer(il) == tkv_dev0) {
+                        plain_dev += (size_t) kv_size*(row_k + row_v);
+                    }
+                }
+                if (all_qsa && rows_ok && n_kv_layers > 0 && plain_bytes > tier_bytes && plain_dev > tier_bytes) {
+                    tkv_fit_buft  = ggml_backend_dev_buffer_type(tkv_dev0);
+                    tkv_fit_saved = plain_dev - tier_bytes;
+                }
+            } else if (all_qsa && rows_ok && n_kv_layers > 0 && plain_bytes <= tier_bytes) {
                 LLAMA_LOG_INFO("%s: LLAMA_TKV_HOT: staying untiered, the plain cache (%.2f MiB) is not larger than the tiered "
                         "region (%.2f MiB)\n", __func__, plain_mib, tier_mib);
             } else if (all_qsa && rows_ok && n_kv_layers > 0) {
@@ -923,6 +936,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
 
     for (const auto & [buft, size] : attn_rot_bufs.memory_breakdown()) {
         ret[buft] += size;
+    }
+
+    if (tkv_fit_buft != nullptr) {
+        auto & size = ret[tkv_fit_buft];
+        size -= std::min(size, tkv_fit_saved);
     }
 
     return ret;
