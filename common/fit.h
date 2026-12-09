@@ -43,7 +43,8 @@ common_params_fit_status common_fit_params(
 
 // to call after common_fit_params, returns the new n_ubatch
 // grows cparams->n_ubatch in powers of 2 up to n_ubatch_max without changing the weights or the context
-// it stops when a device would go below its margin, system memory below 1 GiB, or the context memory would grow
+// it stops when a device would go below its margin, system memory below 1 GiB, or the context memory would grow;
+// with moe_cache_share, device 0 may go that far below its margin and the MoE cache shrinks by what the ubatch took
 uint32_t common_fit_n_ubatch(
      const std::vector<std::string> & paths_model,
            const llama_model_params * mparams,
@@ -53,6 +54,7 @@ uint32_t common_fit_n_ubatch(
        const common_fit_extra_model * extra,         // model to fit alongside the main one, nullptr if there is none
                                bool   extra_follows, // the extra context has no n_ubatch of its own and grows with the main one
                             int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
+                             size_t   moe_cache_share, // bytes of cparams->moe_cache_size (device 0) the ubatch may take, 0 for none
                      ggml_log_level   log_level);
 
 // MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1), to call after common_fit_n_ubatch, returns the new n_ubatch
