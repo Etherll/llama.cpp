@@ -117,9 +117,25 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // TKV: the attention cache a compact indexer cache is paired with (built first), or null
+        const llama_kv_cache *  tkv_attn = nullptr);
 
-    ~llama_kv_cache() = default;
+    ~llama_kv_cache();
+
+    // TKV (experiment): the device holds tkv_hot cells, see ggml-tkv.h
+    bool    tkv_enabled() const { return tkv != nullptr; }
+    uint32_t tkv_hot_cells() const { return tkv_hot; }
+    // compact indexer cache: one row per pool (the row of its last cell) followed by a ring for the other recent cells
+    bool    idx_compact() const { return idxc_ring > 0; }
+    int64_t idx_map_cell(int64_t cell) const { return cell % 4 == 3 ? cell/4 : (int64_t) idxc_pools + cell % idxc_ring; }
+    int32_t tkv_layer(int32_t il) const;
+    int32_t tkv_ident() const { return tkv_id; }
+    int64_t tkv_map_cell(int64_t cell) const;
+    // ring row of a cell this ubatch reads but does not write (its group is one the ubatch writes): no side effects
+    int64_t tkv_ring_row(int64_t cell) const { return (cell/4 % (tkv_ring/4))*4 + cell % 4; }
+    // prefill ubatch size that keeps the picked groups of a ubatch inside the device scratch area
+    uint32_t tkv_ub_limit(uint32_t n_ubatch);
 
     //
     // llama_memory_i
@@ -318,6 +334,21 @@ private:
     // env: LLAMA_KV_SET_ROWS_PER_STREAM (0 = never, 1 = any multi-stream cache, unset = layer tensors over 4 GiB)
     bool set_rows_per_stream = false;
 
+    const struct ggml_tkv_api * tkv_api = nullptr;
+    void *   tkv     = nullptr;
+    uint32_t tkv_hot = 0;
+    uint32_t tkv_dec = 0; // cells a small ubatch addresses
+    uint32_t tkv_ring = 0; // ring cells of one layer in the shared device tensor
+    uint32_t tkv_cache = 0, tkv_pcache = 0, tkv_scratch = 0; // decode cache, whole cache and spill cells of one layer
+    uint32_t tkv_fixed = 0;     // cells of a layer's region before the spill area
+    uint32_t tkv_cache_base = 0, tkv_spill_min = 0;
+    uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
+    uint32_t tkv_ub_cap = 0;
+    int32_t  tkv_id = 0;
+    ggml_backend_dev_t tkv_dev = nullptr; // the GPU of a tiered cache, or of a compact indexer cache beside one
+    uint32_t idxc_ring  = 0;
+    uint32_t idxc_pools = 0;
+
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
@@ -391,10 +422,12 @@ private:
 
     void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
+    void state_write_data_tiered(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
     bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
+    bool state_read_data_tiered(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
@@ -443,6 +476,13 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_pos_contiguous() const;
+    bool     tkv_enabled() const;
+    bool     idx_compact() const;
+    int64_t  idx_map_cell(int64_t cell) const;
+    int32_t  tkv_layer(int32_t il) const;
+    int32_t  tkv_ident() const;
+    int64_t  tkv_map_cell(int64_t cell) const;
+    int64_t  tkv_ring_row(int64_t cell) const;
     uint32_t get_n_kv_rows() const;
     uint32_t get_size() const;
 

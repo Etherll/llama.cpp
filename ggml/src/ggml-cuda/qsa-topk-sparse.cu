@@ -128,6 +128,10 @@ bool ggml_cuda_qsa_topk_sparse_plan(ggml_backend_cuda_context & ctx, const ggml_
             !ctx.stream_context().concurrent_events.empty()) {
         return false;
     }
+    // a tiered KV cache (op_params[1]) places its groups in the mask op itself (top-k-mask.cu), so the op has to run
+    if (ggml_get_op_params_i32(t, 1) != 0) {
+        return false;
+    }
     const ggml_tensor * mask = t->src[0];
     const int64_t n_kv = t->ne[0];
     if (qsa_topk_sparse_max_nkv() > 0 && n_kv > qsa_topk_sparse_max_nkv()) {

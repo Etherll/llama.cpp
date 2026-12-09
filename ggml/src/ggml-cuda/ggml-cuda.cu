@@ -4203,6 +4203,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->computes = true;
 
+    ggml_cuda_tkv_pre_graph();
+
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
     uint64_t graph_key = 0;
@@ -5992,6 +5994,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_copy_regions_async") == 0) {
         return (void *)ggml_backend_cuda_copy_regions_async;
+    }
+    if (strcmp(name, "ggml_backend_cuda_tkv_api") == 0) {
+        return (void *) ggml_cuda_tkv_get_api();
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

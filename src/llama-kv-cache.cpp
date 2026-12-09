@@ -5,6 +5,8 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#include "ggml-tkv.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -81,7 +83,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+     const llama_kv_cache * tkv_attn) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -101,6 +104,106 @@ llama_kv_cache::llama_kv_cache(
     }
 
     const uint32_t n_layer = hparams.n_layer_all;
+
+    // TKV (experiment): a non-zero LLAMA_TKV_HOT keeps the sparse-attention cache in host memory and a fixed region per
+    // layer on the device (see ggml-tkv.h)
+    uint32_t kv_size_dev = kv_size;
+    {
+        const char * env = getenv("LLAMA_TKV_HOT");
+        const bool tkv_on = env != nullptr && atoll(env) != 0; // 0 is off
+        const bool is_idx = strcmp(name_tag, "idx_") == 0;
+        if (tkv_attn && tkv_attn->tkv_enabled() && is_idx && offload && !no_alloc && n_stream == 1 && n_seq_max == 1 && !other && hparams.indexer_kpool == 4 && idxc_ring == 0) {
+            const char * env_ring = getenv("LLAMA_TKV_IDX_RING");
+            const uint32_t ring = GGML_PAD((uint32_t) (env_ring ? atoll(env_ring) : 16384), 256);
+            if (ring > 0 && kv_size/4 + ring + 512 < kv_size) {
+                idxc_ring   = ring;
+                tkv_dev     = tkv_attn->tkv_dev;
+                idxc_pools  = GGML_PAD(kv_size/4 + 1, 256);
+                kv_size_dev = idxc_pools + idxc_ring;
+                LLAMA_LOG_INFO("%s: compact indexer cache: %u pool rows + %u ring rows\n", __func__, idxc_pools, idxc_ring);
+            }
+        }
+        // one sequence: the mask op reads a pick as the group of the same index, which holds only while the cells of one
+        // sequence are its positions in order; the spill area of a decode step holds 4 rows of 512 picks
+        if (tkv_on && !is_idx && !is_indexer && offload && !no_alloc && n_stream == 1 && !other && !v_trans && hparams.indexer_kpool == 4 &&
+                n_seq_max == 1 && hparams.indexer_top_k <= 512*4) {
+            bool all_qsa = true;
+            ggml_backend_dev_t tkv_dev0 = nullptr;
+            for (uint32_t il = 0; il < n_layer; il++) {
+                if (hparams.has_kv(il) && (!filter || filter(il)) && hparams.dsv4_compress_ratios[il] != 4) {
+                    all_qsa = false;
+                }
+                // the layers share one device tensor: with a layer of the cache on the CPU or on another GPU, stay untiered
+                if (hparams.has_kv(il) && (!filter || filter(il))) {
+                    auto * dev = model.dev_layer(il);
+                    if (tkv_dev0 == nullptr) {
+                        tkv_dev0 = dev;
+                    }
+                    if (dev != tkv_dev0 || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        all_qsa = false;
+                    }
+                }
+            }
+            uint32_t n_kv_layers = 0;
+            for (uint32_t il = 0; il < n_layer; il++) {
+                n_kv_layers += hparams.has_kv(il) && (!filter || filter(il)) ? 1 : 0;
+            }
+            const char * env_ring    = getenv("LLAMA_TKV_RING");
+            const char * env_scratch = getenv("LLAMA_TKV_SCRATCH");
+            const uint32_t ring    = GGML_PAD((uint32_t) (env_ring    ? atoll(env_ring)    : 2048),   256);
+            const uint32_t scratch = GGML_PAD((uint32_t) (env_scratch ? atoll(env_scratch) : 65536), 8192);
+            const char * env_cache  = getenv("LLAMA_TKV_CACHE");
+            const uint32_t cache  = GGML_PAD((uint32_t) (env_cache  ? atoll(env_cache)  : 16384), 256);
+            // one K and one V tensor for all layers: a region [ring | cache | spill] per layer (the layout is defined
+            // in ggml-tkv), a ubatch addresses a prefix of its layer's region
+            const char * env_pcache = getenv("LLAMA_TKV_PCACHE");
+            const uint32_t pcache = GGML_PAD((uint32_t) (env_pcache ? atoll(env_pcache) : 65536), cache);
+            const uint32_t region = ring + 4*512*4 + pcache + scratch;
+            const uint32_t hot = region;
+            // the layers share one K and one V tensor (a cache without V, MLA, is not tiered), the mask op copies rows in
+            // 4-byte words and keeps a 64-bit layer mask
+            size_t row_k = 0;
+            size_t row_v = 0;
+            bool rows_ok = n_kv_layers <= 64 && !hparams.is_mla();
+            for (uint32_t il = 0; il < n_layer; il++) {
+                if (hparams.has_kv(il) && (!filter || filter(il))) {
+                    const size_t rk = ggml_row_size(type_k, hparams.n_embd_k_gqa(il));
+                    const size_t rv = ggml_row_size(type_v, hparams.n_embd_v_gqa(il));
+                    if (row_k == 0) {
+                        row_k = rk;
+                        row_v = rv;
+                    }
+                    rows_ok = rows_ok && rk == row_k && rv == row_v && rk % 4 == 0 && rv % 4 == 0;
+                }
+            }
+            // the tier only pays off when the plain cache would take more VRAM than the fixed regions
+            const size_t plain_bytes = (size_t) n_kv_layers*kv_size*(row_k + row_v);
+            const size_t tier_bytes  = (size_t) n_kv_layers*region *(row_k + row_v);
+            const double plain_mib = plain_bytes/1048576.0;
+            const double tier_mib  = tier_bytes /1048576.0;
+            if (all_qsa && rows_ok && n_kv_layers > 0 && plain_bytes <= tier_bytes) {
+                LLAMA_LOG_INFO("%s: LLAMA_TKV_HOT: staying untiered, the plain cache (%.2f MiB) is not larger than the tiered "
+                        "region (%.2f MiB)\n", __func__, plain_mib, tier_mib);
+            } else if (all_qsa && rows_ok && n_kv_layers > 0) {
+                LLAMA_LOG_INFO("%s: LLAMA_TKV_HOT: tiered, %.2f MiB of regions on the device instead of a %.2f MiB plain cache\n",
+                        __func__, tier_mib, plain_mib);
+                tkv_hot     = hot;
+                tkv_ring    = ring;
+                tkv_cache   = cache;
+                tkv_pcache  = pcache;
+                tkv_scratch = scratch;
+                tkv_region  = region;
+                kv_size_dev = n_kv_layers*region;
+                tkv_dev     = tkv_dev0;
+            } else {
+                LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer, the layers on one GPU, "
+                        "at most 64 such layers, a V cache and equal K/V rows of a multiple of 4 bytes)\n", __func__);
+            }
+        } else if (tkv_on && !is_idx && !is_indexer && !no_alloc && !other && hparams.indexer_kpool == 4) {
+            LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the tiered cache needs one sequence (-np 1), an offloaded cache with flash attention "
+                    "and an indexer top-k of at most 2048\n", __func__);
+        }
+    }
 
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
@@ -215,7 +318,8 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
         if (offload) {
-            auto * dev = model.dev_layer(il);
+            // TKV: every layer of a tiered cache (and of its compact indexer cache) lives on the tier's GPU
+            auto * dev = tkv_dev ? tkv_dev : model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
@@ -231,18 +335,25 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        // TKV: the layers share one K and one V tensor
+        const bool tkv_shared = tkv_hot > 0 && !layers.empty();
 
-        has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
-        has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+        ggml_tensor * k = tkv_shared ? layers[0].k : has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size_dev, n_stream) : nullptr;
+        ggml_tensor * v = tkv_shared ? layers[0].v : has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size_dev, n_stream) : nullptr;
+
+        if (!tkv_shared) {
+            has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
+            has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
+        } else {
+            GGML_ASSERT(k->ne[0] == n_embd_k_gqa && v->ne[0] == n_embd_v_gqa);
+        }
 
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size_dev, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size_dev, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -296,6 +407,36 @@ llama_kv_cache::llama_kv_cache(
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
+
+    if (tkv_hot > 0) {
+        GGML_ASSERT(!layers.empty());
+        auto * dev = tkv_dev ? tkv_dev : model.dev_layer(layers[0].il);
+        tkv_api = (const ggml_tkv_api *) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_tkv_api");
+        if (tkv_api == nullptr) {
+            throw std::runtime_error("LLAMA_TKV_HOT: the backend has no tiered KV support");
+        }
+        ggml_tkv_params tp = {};
+        tp.n_layers  = (int) layers.size();
+        tp.row_k     = ggml_row_size(layers[0].k->type, layers[0].k->ne[0]);
+        tp.row_v     = ggml_row_size(layers[0].v->type, layers[0].v->ne[0]);
+        tp.n_cells   = kv_size;
+        tp.n_ring    = tkv_ring;
+        tp.n_cache   = tkv_cache;
+        tp.n_pcache  = tkv_pcache;
+        tp.n_scratch = tkv_scratch;
+        tp.n_total   = (int64_t) layers.size()*tkv_region;
+        tp.k_dev     = layers[0].k->data;
+        tp.v_dev     = layers[0].v->data;
+        tkv = tkv_api->create(&tp);
+        tkv_dec   = (uint32_t) tp.n_dec;
+        tkv_fixed = (uint32_t) tp.n_fixed;
+        tkv_cache_base = (uint32_t) tp.n_cache_base;
+        tkv_spill_min  = (uint32_t) tp.n_spill_min;
+        tkv_id    = tp.id;
+        if (tkv == nullptr) {
+            throw std::runtime_error("LLAMA_TKV_HOT: failed to create the tiered KV cache");
+        }
     }
 
     {
@@ -445,6 +586,11 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (tkv != nullptr) {
+        tkv_api->forget(tkv);
+        tkv_ub_cap = 0; // the adaptive prefill ubatch starts over too
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -503,6 +649,20 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+        }
+    }
+
+    // TKV: an emptied cache forgets what its device cache held (see forget), so the next prompt runs as on a fresh one.
+    // A partial removal (a kept prefix, a rejected draft) keeps it: the copies of groups that get rewritten are dropped
+    // as their cells are written again
+    if (tkv != nullptr) {
+        uint32_t n_used = 0;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            n_used += v_cells[s].get_used();
+        }
+        if (n_used == 0) {
+            tkv_api->forget(tkv);
+            tkv_ub_cap = 0;
         }
     }
 
@@ -625,6 +785,12 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
     // If we freed up a slot, set head to it so searching can start there.
     if (new_head != cells.size() && new_head < head) {
         head = new_head;
+    }
+
+    // TKV: as in seq_rm, an emptied cache forgets what its device cache held
+    if (tkv != nullptr && cells.get_used() == 0) {
+        tkv_api->forget(tkv);
+        tkv_ub_cap = 0;
     }
 }
 
@@ -1260,6 +1426,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // TKV: the rows of a tiered cache (and of its compact indexer cache) are not at their cells, a K-shift over the
+    // tensors would rotate the device ring and scratch instead of the cells, and the tier reads a pick as the group
+    // of the same index, which only holds while the cells of the sequence are its positions in order
+    if (tkv != nullptr || idxc_ring > 0) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1331,7 +1503,66 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
     return seq_to_stream[seq_id];
 }
 
+llama_kv_cache::~llama_kv_cache() {
+    if (tkv != nullptr) {
+        tkv_api->destroy(tkv);
+    }
+}
+
+int32_t llama_kv_cache::tkv_layer(int32_t il) const {
+    if (tkv == nullptr) {
+        return -1;
+    }
+    return map_layer_ids.at(il);
+}
+
+int64_t llama_kv_cache::tkv_map_cell(int64_t cell) const {
+    return tkv_api->map_write(tkv, cell);
+}
+
+uint32_t llama_kv_cache::tkv_ub_limit(uint32_t n_ubatch) {
+    if (tkv == nullptr) {
+        return n_ubatch;
+    }
+    if (tkv_ub_cap == 0) {
+        tkv_ub_cap = n_ubatch;
+    }
+    // the union of the picks of a ubatch grows with the context and with the ubatch: halve early, grow back slowly
+    // the groups a ubatch picks outside the ring go to the cache, and to the spill area when their set is taken.
+    // Halve the ubatch while there is room left; double it only if the spill area held the groups that could add
+    int n_union = 0;
+    const int peak = tkv_api->take_peak(tkv, &n_union); // spill cells
+    const uint32_t cap_prev = tkv_ub_cap;
+    if (peak >= 0) {
+        if (5*(uint64_t) peak > 4*(uint64_t) tkv_scratch) {
+            tkv_ub_cap = std::max<uint32_t>(32, tkv_ub_cap/2);
+        } else if (5*((uint64_t) peak + n_union) < 2*(uint64_t) tkv_scratch) {
+            tkv_ub_cap = std::min<uint32_t>(n_ubatch, tkv_ub_cap*2);
+        }
+    }
+    if (tkv_ub_cap != cap_prev) {
+        LLAMA_LOG_WARN("%s: TKV: prefill ubatch %u -> %u (%d spill cells of %u, %d cells picked)\n", __func__, cap_prev, tkv_ub_cap, peak, tkv_scratch, n_union);
+    }
+    return std::min(std::min(tkv_ub_cap, n_ubatch), tkv_ring - 4);
+}
+
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+    if (tkv != nullptr) {
+        // decode steps address a narrow window of the device cells, the mask ops scale with it
+        if (sinfo.size() <= 4) {
+            return tkv_dec;
+        }
+        // larger ubatches: the groups that spill cannot outnumber the cells in use
+        const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
+        // while the context fits in the cache, a prefix of it as large as the context and a small spill area
+        // (the layout is defined in ggml-tkv)
+        const uint32_t pc = std::max(GGML_PAD(used, 8192), tkv_cache);
+        if (pc < tkv_pcache) {
+            return tkv_cache_base + pc + tkv_spill_min;
+        }
+        return tkv_fixed + std::min(tkv_scratch, GGML_PAD(used, 8192));
+    }
+
     uint32_t result = 0;
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
@@ -1512,7 +1743,9 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
             ggml_row_size(k->type, hparams.n_embd_head_k(il)),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
-            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
+            ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0 +
+            // TKV: a decode ubatch addresses the region of its layer
+            (tkv != nullptr ? ggml_row_size(k->type, n_embd_k_gqa)*ikv*tkv_region : 0));
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -1535,7 +1768,8 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
                 ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
-                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
+                ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0 +
+                (tkv != nullptr ? ggml_row_size(v->type, n_embd_v_gqa)*ikv*tkv_region : 0));
     }
 
     // note: v->nb[1] > v->nb[2]
@@ -1644,6 +1878,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
         k = ggml_reshape_2d(ctx, k, n_embd_gqa, kv_size*n_stream);
     }
 
+    if (tkv != nullptr) {
+        // the ring of this layer inside the shared tensor, the idxs are ring rows
+        k = ggml_view_2d(ctx, k, k->ne[0], tkv_ring, k->nb[1], (size_t) ikv*tkv_region*k->nb[1]);
+    }
+
     // store the current K values into the cache
     return ggml_set_rows(ctx, k, k_cur, k_idxs);
 }
@@ -1682,6 +1921,10 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 
             // merge the buffer across all streams because the idxs are global
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
+        }
+
+        if (tkv != nullptr) {
+            v = ggml_view_2d(ctx, v, v->ne[0], tkv_ring, v->nb[1], (size_t) ikv*tkv_region*v->nb[1]);
         }
 
         return ggml_set_rows(ctx, v, v_cur, v_idxs);
@@ -1766,12 +2009,15 @@ void llama_kv_cache::set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ub
     GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
     int64_t * data = (int64_t *) dst->data;
 
+    // TKV: a ubatch must fit the ring of a layer, its groups are written before they are read back
+    GGML_ASSERT(tkv == nullptr || sinfo.size() + 4 <= tkv_ring);
+
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         // per-stream writes address one stream's slice, so their row ids are local to it
         const int64_t offs = n_stream > 1 && set_rows_per_stream ? 0 : sinfo.strm[s]*get_size();
 
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
-            data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+            data[s*sinfo.size() + i] = tkv ? tkv_map_cell(sinfo.idxs[s][i]) : idxc_ring ? idx_map_cell(sinfo.idxs[s][i]) : offs + sinfo.idxs[s][i];
         }
     }
 }
@@ -1788,7 +2034,7 @@ void llama_kv_cache::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ub
             const int64_t offs = n_stream > 1 && set_rows_per_stream ? 0 : sinfo.strm[s]*get_size();
 
             for (uint32_t i = 0; i < sinfo.size(); ++i) {
-                data[s*sinfo.size() + i] = offs + sinfo.idxs[s][i];
+                data[s*sinfo.size() + i] = tkv ? tkv_map_cell(sinfo.idxs[s][i]) : offs + sinfo.idxs[s][i];
             }
         }
     } else {
@@ -2723,7 +2969,145 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+// TKV: the tiered K/V cache and the compact indexer cache keep rows outside the cell layout of their tensors. Their
+// state is the rows of the cells in order, gathered from where they live, under a tag of the layout
+static const uint32_t TKV_STATE_TAG_KV  = 0x31564b54; // "TKV1"
+static const uint32_t TKV_STATE_TAG_IDX = 0x31584449; // "IDX1"
+static const int64_t  TKV_STATE_CHUNK   = 8192;
+
+void llama_kv_cache::state_write_data_tiered(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    const uint32_t tag     = tkv ? TKV_STATE_TAG_KV : TKV_STATE_TAG_IDX;
+    const uint32_t n_layer = layers.size();
+    const uint64_t row_k   = ggml_row_size(layers[0].k->type, layers[0].k->ne[0]);
+    const uint64_t row_v   = tkv ? ggml_row_size(layers[0].v->type, layers[0].v->ne[0]) : 0;
+    const uint32_t n_range = cr.data.size();
+    io.write(&tag,     sizeof(tag));
+    io.write(&n_layer, sizeof(n_layer));
+    io.write(&row_k,   sizeof(row_k));
+    io.write(&row_v,   sizeof(row_v));
+    io.write(&n_range, sizeof(n_range));
+    for (const auto & r : cr.data) {
+        const uint32_t c01[2] = { r.first, r.second };
+        io.write(c01, sizeof(c01));
+    }
+
+    if (tkv) {
+        std::vector<uint8_t> bk(TKV_STATE_CHUNK*row_k), bv(TKV_STATE_CHUNK*row_v);
+        for (uint32_t li = 0; li < n_layer; ++li) {
+            for (const auto & r : cr.data) {
+                for (int64_t c = r.first; c < (int64_t) r.second; c += TKV_STATE_CHUNK) {
+                    const int64_t m = std::min<int64_t>(TKV_STATE_CHUNK, r.second - c);
+                    tkv_api->read_rows(tkv, (int) li, c, m, bk.data(), bv.data());
+                    io.write(bk.data(), m*row_k);
+                    io.write(bv.data(), m*row_v);
+                }
+            }
+        }
+        return;
+    }
+
+    // compact indexer cache: from a snapshot of each layer, the row of a cell is at idx_map_cell
+    std::vector<uint8_t> img;
+    for (uint32_t li = 0; li < n_layer; ++li) {
+        ggml_tensor * k = layers[li].k_stream[cr.strm];
+        GGML_ASSERT(ggml_row_size(k->type, k->ne[0]) == row_k);
+        img.resize(ggml_nbytes(k));
+        ggml_backend_tensor_get(k, img.data(), 0, img.size());
+        for (const auto & r : cr.data) {
+            for (int64_t c = r.first; c < (int64_t) r.second; ++c) {
+                io.write(img.data() + idx_map_cell(c)*row_k, row_k);
+            }
+        }
+    }
+}
+
+bool llama_kv_cache::state_read_data_tiered(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+    uint32_t tag, n_layer, n_range;
+    uint64_t row_k, row_v;
+    io.read(&tag,     sizeof(tag));
+    io.read(&n_layer, sizeof(n_layer));
+    io.read(&row_k,   sizeof(row_k));
+    io.read(&row_v,   sizeof(row_v));
+    io.read(&n_range, sizeof(n_range));
+    const uint64_t row_k_want = ggml_row_size(layers[0].k->type, layers[0].k->ne[0]);
+    const uint64_t row_v_want = tkv ? ggml_row_size(layers[0].v->type, layers[0].v->ne[0]) : 0;
+    if (tag != (tkv ? TKV_STATE_TAG_KV : TKV_STATE_TAG_IDX) || n_layer != layers.size() || row_k != row_k_want || row_v != row_v_want) {
+        LLAMA_LOG_ERROR("%s: the state is not of a tiered cache with this layout\n", __func__);
+        return false;
+    }
+    std::vector<int64_t> src;
+    src.reserve(cell_count);
+    std::vector<std::pair<uint32_t, uint32_t>> ranges(n_range);
+    for (auto & r : ranges) {
+        uint32_t c01[2];
+        io.read(c01, sizeof(c01));
+        r = { c01[0], c01[1] };
+        for (uint32_t c = c01[0]; c < c01[1]; ++c) {
+            src.push_back(c);
+        }
+    }
+    const auto & dst = sinfo.idxs[0];
+    if (src.size() != cell_count || dst.size() != cell_count) {
+        LLAMA_LOG_ERROR("%s: the state holds %zu cells, %u expected\n", __func__, src.size(), cell_count);
+        return false;
+    }
+
+    if (tkv) {
+        std::vector<uint8_t> bk(TKV_STATE_CHUNK*row_k), bv(TKV_STATE_CHUNK*row_v);
+        for (uint32_t li = 0; li < n_layer; ++li) {
+            size_t i = 0;
+            for (const auto & r : ranges) {
+                for (int64_t c = r.first; c < (int64_t) r.second; c += TKV_STATE_CHUNK) {
+                    const int64_t m = std::min<int64_t>(TKV_STATE_CHUNK, r.second - c);
+                    io.read(bk.data(), m*row_k);
+                    io.read(bv.data(), m*row_v);
+                    // the destination cells, in runs
+                    for (int64_t j0 = 0; j0 < m; ) {
+                        int64_t j1 = j0 + 1;
+                        while (j1 < m && dst[i + j1] == dst[i + j1 - 1] + 1) {
+                            ++j1;
+                        }
+                        if (!tkv_api->write_rows(tkv, (int) li, dst[i + j0], j1 - j0, bk.data() + j0*row_k, bv.data() + j0*row_v)) {
+                            return false;
+                        }
+                        j0 = j1;
+                    }
+                    i += m;
+                }
+            }
+        }
+        const auto [d0, d1] = std::minmax_element(dst.begin(), dst.end());
+        tkv_api->seat(tkv, *d0, (int64_t) *d1 + 1);
+        return true;
+    }
+
+    // compact indexer cache: a group's pooled row only fits a group of the same cells
+    for (uint32_t i = 0; i < cell_count; ++i) {
+        if (dst[i] % 4 != src[i] % 4) {
+            LLAMA_LOG_ERROR("%s: cell %u of the state would move to cell %u, the compact indexer cache needs the same offset in a group\n",
+                    __func__, (uint32_t) src[i], dst[i]);
+            return false;
+        }
+    }
+    // in cell order, so the newest rows of the ring win
+    std::vector<uint8_t> img;
+    for (uint32_t li = 0; li < n_layer; ++li) {
+        ggml_tensor * k = layers[li].k_stream[strm];
+        img.resize(ggml_nbytes(k));
+        ggml_backend_tensor_get(k, img.data(), 0, img.size());
+        for (uint32_t i = 0; i < cell_count; ++i) {
+            io.read(img.data() + idx_map_cell(dst[i])*row_k, row_k);
+        }
+        ggml_backend_tensor_set(k, img.data(), 0, img.size());
+    }
+    return true;
+}
+
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
+    if (tkv != nullptr || idxc_ring > 0) {
+        state_write_data_tiered(io, cr);
+        return;
+    }
     const auto & cells = v_cells[cr.strm];
 
     const uint32_t v_trans = this->v_trans ? 1 : 0;
@@ -3003,6 +3387,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
+    if (tkv != nullptr || idxc_ring > 0) {
+        return state_read_data_tiered(io, strm, cell_count, sinfo);
+    }
     auto & cells = v_cells[strm];
 
     // batch the scatter reads per contiguous run of destination indices
@@ -3040,6 +3427,12 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
     if (cell_count > cells.size()) {
         LLAMA_LOG_ERROR("%s: not enough cells in kv cache to restore state (%u > %u)\n", __func__, cell_count, cells.size());
+        return false;
+    }
+
+    if (v_trans > 1) {
+        // TKV1/IDX1: the state of a tiered cache
+        LLAMA_LOG_ERROR("%s: the state is of a tiered cache (LLAMA_TKV_HOT), this cache is not tiered\n", __func__);
         return false;
     }
 
@@ -3210,7 +3603,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     seq_rm(seq_id, -1, -1);
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
-    if (sinfo.empty() || sinfo.size() == 0) {
+    // (tiered caches: the rows are not at their cells in the tensors, the selection never picks free cells)
+    if (sinfo.empty() || sinfo.size() == 0 || tkv != nullptr || idxc_ring > 0) {
         return;
     }
 
@@ -3286,7 +3680,7 @@ llama_kv_cache_context::llama_kv_cache_context(llama_memory_status status) : sta
 
 llama_kv_cache_context::llama_kv_cache_context(
         llama_kv_cache * kv) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv) {
-    n_kv = kv->get_size();
+    n_kv = kv->tkv_enabled() ? kv->tkv_hot_cells() : kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
@@ -3387,6 +3781,34 @@ uint32_t llama_kv_cache_context::get_n_kv_pos_contiguous() const {
         i_pos_contiguous = i_cur;
     }
     return n_pos_contiguous;
+}
+
+bool llama_kv_cache_context::tkv_enabled() const {
+    return kv->tkv_enabled();
+}
+
+bool llama_kv_cache_context::idx_compact() const {
+    return kv->idx_compact();
+}
+
+int64_t llama_kv_cache_context::idx_map_cell(int64_t cell) const {
+    return kv->idx_map_cell(cell);
+}
+
+int32_t llama_kv_cache_context::tkv_layer(int32_t il) const {
+    return kv->tkv_layer(il);
+}
+
+int32_t llama_kv_cache_context::tkv_ident() const {
+    return kv->tkv_ident();
+}
+
+int64_t llama_kv_cache_context::tkv_map_cell(int64_t cell) const {
+    return kv->tkv_map_cell(cell);
+}
+
+int64_t llama_kv_cache_context::tkv_ring_row(int64_t cell) const {
+    return kv->tkv_ring_row(cell);
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
