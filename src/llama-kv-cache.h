@@ -124,7 +124,8 @@ public:
     ~llama_kv_cache();
 
     // TKV (experiment): the device holds tkv_hot cells, see ggml-tkv.h
-    bool    tkv_enabled() const { return tkv != nullptr; }
+    // also true for the --fit measurement (no_alloc) of a tiered cache, which builds the tiered graph without the tier
+    bool    tkv_enabled() const { return tkv_hot > 0; }
     uint32_t tkv_hot_cells() const { return tkv_hot; }
     // compact indexer cache: one row per pool (the row of its last cell) followed by a ring for the other recent cells
     bool    idx_compact() const { return idxc_ring > 0; }
@@ -343,9 +344,6 @@ private:
     uint32_t tkv_fixed = 0;     // cells of a layer's region before the spill area
     uint32_t tkv_cache_base = 0, tkv_spill_min = 0;
     uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
-    // no_alloc (--fit): the device memory a tiered cache would save on the tier's GPU, taken off memory_breakdown()
-    ggml_backend_buffer_type_t tkv_fit_buft = nullptr;
-    size_t tkv_fit_saved = 0;
     uint32_t tkv_ub_cap = 0;
     int32_t  tkv_id = 0;
     ggml_backend_dev_t tkv_dev = nullptr; // the GPU of a tiered cache, or of a compact indexer cache beside one
