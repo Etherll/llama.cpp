@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-kv-cache.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -766,8 +768,20 @@ llama_context::~llama_context() {
     ggml_opt_free(opt_ctx);
 }
 
+// TKV: a tiered attention cache lives on one GPU, also for layers whose weights are on the CPU
+static bool llama_memory_tiered(const llama_memory_i * mem) {
+    if (const auto * kv = dynamic_cast<const llama_kv_cache *>(mem)) {
+        return kv->tkv_enabled();
+    }
+    if (const auto * hy = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+        return hy->get_mem_attn()->tkv_enabled();
+    }
+    return false;
+}
+
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
     const char * func = __func__;
+    const bool tiered = llama_memory_tiered(memory.get());
     auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled) {
         if (!enabled) {
             return;
@@ -795,7 +809,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             // but is still wrong for cases like --no-kv-offload.
             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
 
-            if (device_fused != device_layer) {
+            // with a tiered cache, an op that runs on an accelerator for a layer on the CPU is supported there: it
+            // follows the cache, which TKV places on its GPU for every tiered layer
+            const bool fused_on_accel = tiered && device_fused && device_layer &&
+                ggml_backend_dev_type(device_layer)  == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                ggml_backend_dev_type(device_fused) != GGML_BACKEND_DEVICE_TYPE_CPU;
+
+            if (device_fused != device_layer && !fused_on_accel) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,

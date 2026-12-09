@@ -18370,6 +18370,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if ((op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) || mask->type != op->type) {
                     return false;
                 }
+                // op_params[1] > 0: the mask of a tiered KV cache (ggml-tkv.h), only the CUDA backend builds it
+                if (ggml_get_op_params_i32(op, 1) != 0) {
+                    return false;
+                }
 
                 // one workgroup per row
                 const auto & max_wg = device->properties.limits.maxComputeWorkGroupCount;

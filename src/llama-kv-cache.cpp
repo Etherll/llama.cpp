@@ -133,9 +133,13 @@ llama_kv_cache::llama_kv_cache(
                 if (hparams.has_kv(il) && (!filter || filter(il)) && hparams.dsv4_compress_ratios[il] != 4) {
                     all_qsa = false;
                 }
-                // the layers share one device tensor: with a layer of the cache on the CPU or on another GPU, stay untiered
+                // the layers share one device tensor on one GPU; a layer whose weights are on the CPU keeps its cache
+                // there too (its attention follows the cache), a second GPU stays untiered
                 if (hparams.has_kv(il) && (!filter || filter(il))) {
                     auto * dev = model.dev_layer(il);
+                    if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
                     if (tkv_dev0 == nullptr) {
                         tkv_dev0 = dev;
                     }
@@ -143,6 +147,9 @@ llama_kv_cache::llama_kv_cache(
                         all_qsa = false;
                     }
                 }
+            }
+            if (tkv_dev0 == nullptr) {
+                all_qsa = false;
             }
             uint32_t n_kv_layers = 0;
             for (uint32_t il = 0; il < n_layer; il++) {
