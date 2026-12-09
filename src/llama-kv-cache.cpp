@@ -150,7 +150,9 @@ llama_kv_cache::llama_kv_cache(
             }
             const char * env_ring    = getenv("LLAMA_TKV_RING");
             const char * env_scratch = getenv("LLAMA_TKV_SCRATCH");
-            const uint32_t ring    = GGML_PAD((uint32_t) (env_ring    ? atoll(env_ring)    : 2048),   256);
+            // a prefill ubatch must fit in the ring with one more group (tkv_ub_limit): 2304 holds a 2048-token ubatch,
+            // a 2048-cell ring split every 2048-token batch into 2044 + 4 tokens
+            const uint32_t ring    = GGML_PAD((uint32_t) (env_ring    ? atoll(env_ring)    : 2304),   256);
             const uint32_t scratch = GGML_PAD((uint32_t) (env_scratch ? atoll(env_scratch) : 65536), 8192);
             const char * env_cache  = getenv("LLAMA_TKV_CACHE");
             const uint32_t cache  = GGML_PAD((uint32_t) (env_cache  ? atoll(env_cache)  : 16384), 256);
