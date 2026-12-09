@@ -1089,6 +1089,12 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream,
         int32_t * chunk_counts = nullptr);
 
+// the same lists in two passes over the whole GPU; bits: scratch of n_lists*(mask->ne[0]/32 rounded up) words. False where
+// it does not apply, then the lists come from ggml_cuda_flash_attn_ext_compact_mask
+bool ggml_cuda_flash_attn_ext_compact_mask_bits(
+        const ggml_tensor * mask, int32_t * indices, int32_t * counts, uint32_t * bits, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
+        cudaStream_t stream);
+
 template<int D, int ncols1, int ncols2> // D == head size
 __launch_bounds__(D, 1)
 static __global__ void flash_attn_stream_k_fixup_uniform(
@@ -1422,6 +1428,8 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
+    // the pool frees in reverse order of allocation: keep these in the order they are allocated
+    ggml_cuda_pool_alloc<uint32_t> sparse_bits(pool);
     ggml_cuda_pool_alloc<int32_t> rows_union(pool);
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
@@ -1451,8 +1459,21 @@ void launch_fattn(
         const size_t n_chunk_scratch = mask->ne[0] >= FATTN_COMPACT_MASK_MIN_NE && ggml_cuda_fattn_compact_chunks_enabled() ?
             size_t(FATTN_COMPACT_MASK_MAX_CHUNKS)*n_lists : 0;
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_chunk_scratch);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream,
-            n_chunk_scratch ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr);
+        // a tiered cache's TOP_K_MASK (op_params[1] != 0) builds its lists in two passes; everything else takes the chunked compaction
+        const ggml_tensor * mask_src = mask;
+        while (mask_src->view_src) {
+            mask_src = mask_src->view_src;
+        }
+        bool listed = false;
+        if (mask_src->op == GGML_OP_TOP_K_MASK && ggml_get_op_params_i32(mask_src, 1) != 0) {
+            sparse_bits.alloc(n_lists*((mask->ne[0] + 31)/32));
+            listed = ggml_cuda_flash_attn_ext_compact_mask_bits(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, sparse_bits.ptr, Q->ne[1],
+                ncols1, n_kv_max, main_stream);
+        }
+        if (!listed) {
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream,
+                n_chunk_scratch ? KV_max.ptr + size_t(n_kv_max)*n_lists + n_lists : nullptr);
+        }
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
