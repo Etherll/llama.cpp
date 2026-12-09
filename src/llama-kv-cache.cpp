@@ -205,6 +205,11 @@ llama_kv_cache::llama_kv_cache(
                             __func__, tier_mib, plain_mib);
                 }
                 tkv_hot     = hot;
+                // LLAMA_TKV_CHUNK: unset adapts the attention chunk, 0 shrinks the ubatch instead, n > 1 fixes the chunk
+                const char *    env_chunk = getenv("LLAMA_TKV_CHUNK");
+                const long long chunk_set = env_chunk ? atoll(env_chunk) : -1;
+                tkv_chunked     = chunk_set != 0;
+                tkv_chunk_fixed = chunk_set > 1 ? (uint32_t) chunk_set : 0;
                 tkv_ring    = ring;
                 tkv_cache   = cache;
                 tkv_pcache  = pcache;
@@ -1558,7 +1563,11 @@ uint32_t llama_kv_cache::tkv_ub_limit(uint32_t n_ubatch) {
         }
     }
     if (tkv_ub_cap != cap_prev) {
-        LLAMA_LOG_WARN("%s: TKV: prefill ubatch %u -> %u (%d spill cells of %u, %d cells picked)\n", __func__, cap_prev, tkv_ub_cap, peak, tkv_scratch, n_union);
+        LLAMA_LOG_WARN("%s: TKV: %s %u -> %u (%d spill cells of %u, %d cells picked)\n", __func__,
+                tkv_chunked ? "attention chunk" : "prefill ubatch", cap_prev, tkv_ub_cap, peak, tkv_scratch, n_union);
+    }
+    if (tkv_chunked) {
+        return std::min(n_ubatch, tkv_ring - 4);
     }
     return std::min(std::min(tkv_ub_cap, n_ubatch), tkv_ring - 4);
 }
@@ -3818,6 +3827,10 @@ int32_t llama_kv_cache_context::tkv_layer(int32_t il) const {
 
 int32_t llama_kv_cache_context::tkv_ident() const {
     return kv->tkv_ident();
+}
+
+uint32_t llama_kv_cache_context::tkv_chunk() const {
+    return kv->tkv_chunk();
 }
 
 int64_t llama_kv_cache_context::tkv_map_cell(int64_t cell) const {

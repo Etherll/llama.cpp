@@ -137,6 +137,9 @@ public:
     int64_t tkv_ring_row(int64_t cell) const { return (cell/4 % (tkv_ring/4))*4 + cell % 4; }
     // prefill ubatch size that keeps the picked groups of a ubatch inside the device scratch area
     uint32_t tkv_ub_limit(uint32_t n_ubatch);
+    // rows per attention chunk of a prefill ubatch, 0 for one chunk: chunks keep the picks inside the spill area
+    // while the ubatch stays large for the weights (LLAMA_TKV_CHUNK=0 shrinks the ubatch instead)
+    uint32_t tkv_chunk() const { return tkv != nullptr && tkv_chunked ? (tkv_chunk_fixed ? tkv_chunk_fixed : tkv_ub_cap) : 0; }
 
     //
     // llama_memory_i
@@ -345,6 +348,8 @@ private:
     uint32_t tkv_cache_base = 0, tkv_spill_min = 0;
     uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
     uint32_t tkv_ub_cap = 0;
+    bool     tkv_chunked = true;
+    uint32_t tkv_chunk_fixed = 0; // LLAMA_TKV_CHUNK=n > 1: every prefill ubatch attends in chunks of n rows
     int32_t  tkv_id = 0;
     ggml_backend_dev_t tkv_dev = nullptr; // the GPU of a tiered cache, or of a compact indexer cache beside one
     uint32_t idxc_ring  = 0;
@@ -482,6 +487,7 @@ public:
     int64_t  idx_map_cell(int64_t cell) const;
     int32_t  tkv_layer(int32_t il) const;
     int32_t  tkv_ident() const;
+    uint32_t tkv_chunk() const;
     int64_t  tkv_map_cell(int64_t cell) const;
     int64_t  tkv_ring_row(int64_t cell) const;
     uint32_t get_n_kv_rows() const;

@@ -3303,6 +3303,19 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inp_pos,
                             int   il);
 
+        // TKV: a prefill ubatch whose picks would overflow the device spill area attends in chunks of rows, each with
+        // the mask op of its own rows; build_qsa_sel leaves the mask inputs here instead of one mask for all rows
+        struct qsa_chunks {
+            int64_t       chunk = 0; // rows per chunk, 0: one mask
+            ggml_tensor * keep  = nullptr;
+            ggml_tensor * top_k = nullptr;
+            ggml_tensor * score = nullptr;
+            ggml_tensor * pools = nullptr;
+            ggml_tensor * tail  = nullptr;
+            int32_t       op0 = 0, op1 = 0;
+        };
+        qsa_chunks qsa_ch;
+
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,

@@ -829,6 +829,7 @@ public:
         res &= n_kv              == (mctx->get_attn()->tkv_enabled() ? mctx->get_attn()->get_n_kv() : idx->get_n_kv());
         res &= n_new             == mctx->get_n_kpool_new();
         res &= identity          == (params.ubatch.n_tokens <= 8 && mctx->kpool_identity());
+        res &= chunk             == (mctx->get_attn()->tkv_enabled() ? mctx->get_attn()->tkv_chunk() : 0);
 
         return res;
     }
@@ -850,6 +851,7 @@ public:
     uint32_t n_new = 0; // padded to a stable bound, never below 1
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
+    uint32_t chunk = 0; // TKV: rows per attention chunk, 0 for one
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -885,6 +887,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_hyb->get_attn()->tkv_enabled() ? mctx_hyb->get_attn()->get_n_kv() : mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
+    inp->chunk = mctx_hyb->get_attn()->tkv_enabled() ? mctx_hyb->get_attn()->tkv_chunk() : 0;
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
@@ -986,6 +989,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        // TKV: a ubatch larger than the attention chunk leaves its mask inputs to build_attn_qsa, see qsa_chunks
+        if (mctx_hyb->get_attn()->tkv_enabled() && inp_kpool->chunk > 0 && n_tokens > inp_kpool->chunk) {
+            qsa_ch.chunk = inp_kpool->chunk;
+            qsa_ch.keep  = keep;
+            // the picks carry their visibility (-1: dead), so the chunks need not keep the [n_pool, n_tokens] scores
+            // alive: each layer's scores would otherwise stay through all its chunks and the compute buffer grows
+            ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+            ggml_tensor * live      = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+            live = ggml_reshape_2d(ctx0, live, n_top_pool, n_tokens);
+            ggml_tensor * picks = ggml_scale_bias(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), 1.0f, 1.0f);
+            picks = ggml_scale_bias(ctx0, ggml_mul(ctx0, picks, live), 1.0f, -1.0f); // (p + 1)*live - 1
+            qsa_ch.top_k = ggml_cast(ctx0, picks, GGML_TYPE_I32);
+            qsa_ch.score = nullptr;
+            qsa_ch.pools = inp_kpool->lean ? nullptr : inp_kpool->pool_idxs;
+            qsa_ch.tail  = inp_kpool->tail_idxs;
+            qsa_ch.op0   = mctx_hyb->get_attn()->tkv_layer(il) + 1;
+            qsa_ch.op1   = mctx_hyb->get_attn()->tkv_ident();
+            return nullptr;
+        }
         ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->lean ? nullptr : inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
@@ -1096,6 +1118,68 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
+    if (qsa_ch.chunk > 0) {
+        // TKV: chunks of rows of about equal size, each pulls its own picks into the spill area and attends to them.
+        // A chunk's pulls overwrite the spill area and cache slots the chunk before it reads, so its keep row takes a
+        // zero that depends on that chunk's output: the mask op waits for the attention before it
+        const int64_t n_rows   = q->ne[2];
+        const int64_t n_chunks = (n_rows + qsa_ch.chunk - 1)/qsa_ch.chunk;
+        const int64_t n_per    = (n_rows + n_chunks - 1)/n_chunks;
+
+        std::vector<ggml_tensor *> outs;
+        ggml_tensor * prev = nullptr;
+        for (int64_t r0 = 0; r0 < n_rows; r0 += n_per) {
+            const int64_t nr = std::min(n_per, n_rows - r0);
+
+            ggml_tensor * keep = qsa_ch.keep;
+            if (prev) {
+                ggml_tensor * dep = ggml_fill(ctx0, ggml_view_1d(ctx0, prev, 1, 0), 0.0f);
+                keep = ggml_add(ctx0, keep, ggml_cast(ctx0, dep, keep->type));
+            }
+            ggml_tensor * tk = ggml_view_2d(ctx0, qsa_ch.top_k, qsa_ch.top_k->ne[0], nr, qsa_ch.top_k->nb[1], r0*qsa_ch.top_k->nb[1]);
+            ggml_tensor * sc = qsa_ch.score ? ggml_view_2d(ctx0, qsa_ch.score, qsa_ch.score->ne[0], nr, qsa_ch.score->nb[1], r0*qsa_ch.score->nb[1]) : nullptr;
+            ggml_tensor * tl = ggml_view_2d(ctx0, qsa_ch.tail,  qsa_ch.tail->ne[0],  nr, qsa_ch.tail->nb[1],  r0*qsa_ch.tail->nb[1]);
+
+            ggml_tensor * sel_c = ggml_top_k_mask(ctx0, keep, tk, sc, qsa_ch.pools, tl); // [n_kv, nr]
+            res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel_c, il});
+            ((int32_t *) sel_c->op_params)[0] = qsa_ch.op0;
+            ((int32_t *) sel_c->op_params)[1] = qsa_ch.op1;
+            cb(sel_c, "indexer_sel", il);
+
+            GGML_ASSERT(sel_c->ne[0] == k->ne[2] && k->ne[3] == 1);
+            sel_c = ggml_reshape_4d(ctx0, sel_c, sel_c->ne[0], sel_c->ne[1], 1, 1);
+            cb(sel_c, "kq_mask_qsa", il);
+
+            ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nr, q->nb[1], q->nb[2], r0*q->nb[2]);
+            ggml_tensor * o   = build_attn_mha(q_c, k, v, sel_c, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+            // a copy of the chunk's rows: the attention node's allocation carries the backend's workspace, which a
+            // view kept until the concat would hold for every chunk
+            o = ggml_cont(ctx0, o);
+
+            outs.push_back(o);
+            prev = o;
+        }
+        qsa_ch = {};
+
+        // pairwise, so that no output is copied more than log2(n_chunks) times
+        while (outs.size() > 1) {
+            std::vector<ggml_tensor *> next;
+            for (size_t i = 0; i + 1 < outs.size(); i += 2) {
+                next.push_back(ggml_concat(ctx0, outs[i], outs[i + 1], 1));
+            }
+            if (outs.size() % 2) {
+                next.push_back(outs.back());
+            }
+            outs.swap(next);
+        }
+        ggml_tensor * cur = outs[0];
+        cb(cur, "kqv_out", il);
+        if (inp->self_v_rot[il]) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+        }
+        return cur;
+    }
+
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
     GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
@@ -1126,6 +1210,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
+    qsa_ch = {};
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il) : nullptr;
 
     // Each query head packs the query and gate together.
@@ -1169,7 +1254,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
-    if (sel) {
+    if (sel || qsa_ch.chunk > 0) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,
