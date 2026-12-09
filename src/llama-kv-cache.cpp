@@ -208,11 +208,12 @@ llama_kv_cache::llama_kv_cache(
                             __func__, tier_mib, plain_mib);
                 }
                 tkv_hot     = hot;
-                // LLAMA_TKV_CHUNK: unset adapts the attention chunk, 0 shrinks the ubatch instead, n > 1 fixes the chunk
+                // LLAMA_TKV_CHUNK: unset adapts the attention chunk, 0 shrinks the ubatch instead, n > 1 fixes the chunk (at least 32)
                 const char *    env_chunk = getenv("LLAMA_TKV_CHUNK");
                 const long long chunk_set = env_chunk ? atoll(env_chunk) : -1;
                 tkv_chunked     = chunk_set != 0;
-                tkv_chunk_fixed = chunk_set > 1 ? (uint32_t) chunk_set : 0;
+                // at least the adaptive floor of 32: every chunk adds a mask op and an attention per layer to the graph
+                tkv_chunk_fixed = chunk_set > 1 ? (uint32_t) std::max<long long>(32, chunk_set) : 0;
                 tkv_ring    = ring;
                 tkv_cache   = cache;
                 tkv_pcache  = pcache;

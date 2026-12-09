@@ -2800,16 +2800,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--kv-tier"}, "on|off|auto",
         "tiered KV cache (experimental, Qwen4 sparse attention on CUDA, -np 1): the cache lives in host memory and the GPU keeps a\n"
         "fixed region of about 1.5 GB, which frees VRAM for large context windows (it tiers only above about 138K)\n"
-        "'on' warns when the cache cannot be tiered, 'auto' stays untiered quietly (default: off, or the LLAMA_TKV_HOT variable)",
+        "'on' warns when a setting blocks the tier (-np above 1, no flash attention), 'auto' only notes it; a window\n"
+        "too small to gain stays untiered either way (default: off, or the LLAMA_TKV_HOT variable)",
         [](common_params &, const std::string & value) {
-            if (value == "on") {
+            if (is_truthy(value)) {
                 common_set_env("LLAMA_TKV_HOT", "1");
-            } else if (value == "auto") {
+            } else if (is_autoy(value)) {
                 common_set_env("LLAMA_TKV_HOT", "auto");
-            } else if (value == "off") {
+            } else if (is_falsey(value)) {
                 common_set_env("LLAMA_TKV_HOT", "0");
             } else {
-                throw std::invalid_argument("invalid value");
+                throw std::runtime_error(string_format("error: unknown value for --kv-tier: '%s'\n", value.c_str()));
             }
         }
     ).set_env("LLAMA_ARG_KV_TIER"));

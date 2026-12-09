@@ -186,9 +186,9 @@ void ggml_cuda_top_k_mask_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 // mapped status block, int32 words
 #define TKV_ST_OVERFLOW 0
-#define TKV_ST_ROWS     1     // rows of the last step
-#define TKV_ST_SPILL    80    // + layer: spill slots the last step used
-#define TKV_ST_UNION    144   // + layer: distinct groups outside the ring the last step picked
+#define TKV_ST_ROWS     1     // most rows of a step since the last read
+#define TKV_ST_SPILL    80    // + layer: most spill slots a step used since the last read
+#define TKV_ST_UNION    144   // + layer: most distinct groups outside the ring a step picked since the last read
 #define TKV_WAYS        4     // ways of a cache set
 #define TKV_SPILL_MIN   8192  // spill cells of a larger ubatch while the context fits in the cache
 #define TKV_ST_WORDS    256
@@ -558,6 +558,7 @@ static void tkv_pre_graph(tkv_state * s) {
         s->status[TKV_ST_SPILL  + il] = 0;
         s->status[TKV_ST_UNION  + il] = 0;
     }
+    s->status[TKV_ST_ROWS] = 0;
     const size_t gk = TKV_KPOOL*s->row_k;
     const size_t gv = TKV_KPOOL*s->row_v;
 
@@ -897,10 +898,11 @@ static __global__ void tkv_mark_kernel(
     const int r = blockIdx.x;
     half * dst_row = dst + r*sd1;
     if (r == 0 && threadIdx.x == 0) {
-        status[TKV_ST_SPILL  + il] = cnt[0];
-        status[TKV_ST_UNION  + il] = cnt[3];
+        // a layer attended in chunks of rows (TKV_CHUNK) runs once per chunk: keep the largest
+        status[TKV_ST_SPILL  + il] = max(status[TKV_ST_SPILL + il], cnt[0]);
+        status[TKV_ST_UNION  + il] = max(status[TKV_ST_UNION + il], cnt[3]);
         cnt[3] = 0;
-        status[TKV_ST_ROWS]        = gridDim.x;
+        status[TKV_ST_ROWS]        = max(status[TKV_ST_ROWS], (int32_t) gridDim.x);
         cnt[0] = 0;
         cnt[2] = 0;
         cnt[5] = 0;

@@ -349,7 +349,7 @@ private:
     uint32_t tkv_region = 0;    // cells of one layer's region in the shared device tensor
     uint32_t tkv_ub_cap = 0;
     bool     tkv_chunked = true;
-    uint32_t tkv_chunk_fixed = 0; // LLAMA_TKV_CHUNK=n > 1: every prefill ubatch attends in chunks of n rows
+    uint32_t tkv_chunk_fixed = 0; // LLAMA_TKV_CHUNK=n > 1: every prefill ubatch attends in chunks of max(n, 32) rows
     int32_t  tkv_id = 0;
     ggml_backend_dev_t tkv_dev = nullptr; // the GPU of a tiered cache, or of a compact indexer cache beside one
     uint32_t idxc_ring  = 0;
