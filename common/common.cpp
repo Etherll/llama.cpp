@@ -1518,6 +1518,12 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
         host_free,
         log_level);
+    // a tiered KV cache (LLAMA_TKV_HOT) is sized for prefill ubatches of 2048 (its default ring), so a larger one only costs compute
+    // buffer; whether the cache tiers is decided after the fit, so the variable alone sets the cap
+    const char * env_tkv = getenv("LLAMA_TKV_HOT");
+    if (env_tkv != nullptr && atoll(env_tkv) != 0 && cparams.n_ubatch > 2048) {
+        cparams.n_ubatch = std::max<uint32_t>(2048, params.n_ubatch);
+    }
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
         params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
         params.n_ubatch_grown = true;
