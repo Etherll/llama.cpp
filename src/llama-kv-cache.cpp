@@ -109,8 +109,11 @@ llama_kv_cache::llama_kv_cache(
     // layer on the device (see ggml-tkv.h)
     uint32_t kv_size_dev = kv_size;
     {
+        // --kv-tier sets it: "1" (on), "auto" (on where it tiers, quietly untiered elsewhere), "0" (off)
         const char * env = getenv("LLAMA_TKV_HOT");
-        const bool tkv_on = env != nullptr && atoll(env) != 0; // 0 is off
+        const bool tkv_auto = env != nullptr && strcmp(env, "auto") == 0;
+        const bool tkv_on   = env != nullptr && (tkv_auto || atoll(env) != 0);
+        const ggml_log_level lvl_skip = tkv_auto ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_WARN;
         const bool is_idx = strcmp(name_tag, "idx_") == 0;
         if (tkv_attn && tkv_attn->tkv_enabled() && is_idx && offload && n_stream == 1 && n_seq_max == 1 && !other && hparams.indexer_kpool == 4 && idxc_ring == 0) {
             const char * env_ring = getenv("LLAMA_TKV_IDX_RING");
@@ -218,11 +221,11 @@ llama_kv_cache::llama_kv_cache(
                 kv_size_dev = n_kv_layers*region;
                 tkv_dev     = tkv_dev0;
             } else if (!no_alloc) {
-                LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer, the layers on one GPU, "
+                llama_log_internal(lvl_skip, "%s: LLAMA_TKV_HOT ignored: the cache is not tiered (it needs sparse attention in every layer, the layers on one GPU, "
                         "at most 64 such layers, a V cache and equal K/V rows of a multiple of 4 bytes)\n", __func__);
             }
         } else if (tkv_on && !is_idx && !is_indexer && !no_alloc && !other && hparams.indexer_kpool == 4) {
-            LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT ignored: the tiered cache needs one sequence (-np 1), an offloaded cache with flash attention "
+            llama_log_internal(lvl_skip, "%s: LLAMA_TKV_HOT ignored: the tiered cache needs one sequence (-np 1), an offloaded cache with flash attention "
                     "and an indexer top-k of at most 2048\n", __func__);
         }
     }

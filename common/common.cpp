@@ -1514,7 +1514,8 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
     // a tiered KV cache (LLAMA_TKV_HOT) is sized for prefill ubatches of 2048 (its default ring), so a larger one only costs compute
     // buffer; whether the cache tiers is decided after the fit, so the variable alone sets the cap
     const char * env_tkv = getenv("LLAMA_TKV_HOT");
-    const int32_t n_ubatch_max = std::min(params.n_batch, env_tkv != nullptr && atoll(env_tkv) != 0 ? 2048 : 4096);
+    const bool    tkv_set      = env_tkv != nullptr && (strcmp(env_tkv, "auto") == 0 || atoll(env_tkv) != 0);
+    const int32_t n_ubatch_max = std::min(params.n_batch, tkv_set ? 2048 : 4096);
     // a MoE cache sized by --moe-cache-mib auto fills the device; a larger ubatch may take an eighth of it back: with
     // Qwen4-35B-A3B and an 11.6 GB cache, 1024 instead of 512 runs prefill 30-40% faster at the same decode speed, 2048
     // runs it 2x faster but decodes 20% slower

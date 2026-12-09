@@ -2797,6 +2797,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--kv-tier"}, "on|off|auto",
+        "tiered KV cache (experimental, Qwen4 sparse attention on CUDA, -np 1): the cache lives in host memory and the GPU keeps a\n"
+        "fixed region of about 1.5 GB, which frees VRAM for large context windows (it tiers only above about 138K)\n"
+        "'on' warns when the cache cannot be tiered, 'auto' stays untiered quietly (default: off, or the LLAMA_TKV_HOT variable)",
+        [](common_params &, const std::string & value) {
+            if (value == "on") {
+                common_set_env("LLAMA_TKV_HOT", "1");
+            } else if (value == "auto") {
+                common_set_env("LLAMA_TKV_HOT", "auto");
+            } else if (value == "off") {
+                common_set_env("LLAMA_TKV_HOT", "0");
+            } else {
+                throw std::invalid_argument("invalid value");
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_TIER"));
+    add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {
