@@ -1787,9 +1787,15 @@ uint32_t common_fit_n_ubatch(
         const common_fit_extra_model * extra,
         bool extra_follows,
         int64_t host_free,
+        size_t moe_cache_share,
         ggml_log_level log_level) {
     constexpr int64_t MiB = 1024*1024;
     constexpr int64_t host_margin = 1024*MiB;
+
+    // the memory below the margin of device 0 that the accepted ubatch takes from the MoE cache, and the main context's
+    // device 0 memory then (the cache is part of it)
+    int64_t moe_cache_need = 0;
+    size_t  ctx0_accepted  = 0;
 
     extra_follows = extra_follows && extra != nullptr;
 
@@ -1828,6 +1834,8 @@ uint32_t common_fit_n_ubatch(
         }
 
         bool fits = true;
+        int64_t need = 0;
+        size_t  ctx0 = 0;
         try {
             std::vector<ggml_backend_dev_t> devs;
             uint32_t hp_ngl = 0;
@@ -1840,6 +1848,7 @@ uint32_t common_fit_n_ubatch(
                 common_fit_cpu_extra_scope cpu_extra_scope(cpu_extra);
                 dmds = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
             }
+            ctx0 = dmds[0].mb.context;
 
             // a cache that grows with the ubatch is a sliding-window cache (n_swa + n_ubatch cells), which every decode step reads
             if (context_bytes(dmds) > context_ref) {
@@ -1877,8 +1886,11 @@ uint32_t common_fit_n_ubatch(
                 const int64_t projected_free = dmd.free - int64_t(dmd.mb.total()) - (uma ? host_used : 0);
                 LOG_TRC("%s: n_ubatch=%" PRIu32 ", id=%zu: %" PRId64 " MiB free vs. target of %" PRId64 " MiB\n",
                     __func__, cparams->n_ubatch, id, projected_free/MiB, int64_t(margins[id])/MiB);
-                if (projected_free < int64_t(margins[id])) {
+                const int64_t share = id == 0 ? int64_t(moe_cache_share) : 0;
+                if (projected_free < int64_t(margins[id]) - share) {
                     fits = false;
+                } else if (id == 0) {
+                    need = std::max<int64_t>(0, int64_t(margins[id]) - projected_free);
                 }
             }
 
@@ -1901,6 +1913,33 @@ uint32_t common_fit_n_ubatch(
             }
             break;
         }
+        moe_cache_need = need;
+        ctx0_accepted  = ctx0;
+    }
+
+    // give the MoE cache's memory to the ubatch: the cache is a budget capped at the host expert size, so measure what it
+    // takes on device 0 (the context without it is the context at a zero budget) and shrink that by what is missing
+    if (moe_cache_need > 0 && cparams->moe_cache_size > 0) {
+        const size_t budget = cparams->moe_cache_size;
+        cparams->moe_cache_size = 0;
+        try {
+            std::vector<ggml_backend_dev_t> devs;
+            uint32_t hp_ngl = 0;
+            uint32_t hp_nsk = 0;
+            uint32_t hp_nct = 0;
+            uint32_t hp_nex = 0;
+            const std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            const int64_t cache_used = std::min<int64_t>(budget, int64_t(ctx0_accepted) - int64_t(dmds[0].mb.context));
+            const int64_t cache_new  = cache_used - GGML_PAD(moe_cache_need, MiB);
+            cparams->moe_cache_size  = cache_new > 0 ? size_t(cache_new) : 0;
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: failed to measure memory without a MoE cache: %s\n", __func__, e.what());
+            cparams->moe_cache_size = budget > size_t(moe_cache_share) ? budget - moe_cache_share : 0;
+        }
+    }
+    if (moe_cache_share > 0) {
+        LOG_INF("%s: n_ubatch = %" PRIu32 " with a MoE cache of %zu MiB\n", __func__, cparams->n_ubatch, cparams->moe_cache_size/MiB);
     }
 
     return cparams->n_ubatch;

@@ -1511,19 +1511,22 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
     if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
         margins += mparams.main_gpu;
     }
-    common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
-        margins,
-        std::min(params.n_batch, 4096),
-        extra,
-        params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
-        host_free,
-        log_level);
     // a tiered KV cache (LLAMA_TKV_HOT) is sized for prefill ubatches of 2048 (its default ring), so a larger one only costs compute
     // buffer; whether the cache tiers is decided after the fit, so the variable alone sets the cap
     const char * env_tkv = getenv("LLAMA_TKV_HOT");
-    if (env_tkv != nullptr && atoll(env_tkv) != 0 && cparams.n_ubatch > 2048) {
-        cparams.n_ubatch = std::max<uint32_t>(2048, params.n_ubatch);
-    }
+    const int32_t n_ubatch_max = std::min(params.n_batch, env_tkv != nullptr && atoll(env_tkv) != 0 ? 2048 : 4096);
+    // a MoE cache sized by --moe-cache-mib auto fills the device; a larger ubatch may take an eighth of it back: with
+    // Qwen4-35B-A3B and an 11.6 GB cache, 1024 instead of 512 runs prefill 30-40% faster at the same decode speed, 2048
+    // runs it 2x faster but decodes 20% slower
+    const size_t moe_cache_share = params.moe_cache_auto ? cparams.moe_cache_size/8 : 0;
+    common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
+        margins,
+        std::max(n_ubatch_max, params.n_ubatch),
+        extra,
+        params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
+        host_free,
+        moe_cache_share,
+        log_level);
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
         params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
         params.n_ubatch_grown = true;
