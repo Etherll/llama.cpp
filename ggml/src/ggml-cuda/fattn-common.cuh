@@ -82,6 +82,17 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+// attention masked by a tiered cache's TOP_K_MASK (op_params[1] != 0) runs in chunks of rows over the same window: its
+// F16 copy of K/V comes from the pool, which hands the same memory to each chunk, instead of from the output's own
+// allocation, which the graph kept once per chunk (round 9: 128-row chunks made the compute buffer 4.5 GB at -c 262144)
+static inline bool ggml_cuda_flash_attn_ext_f16_from_pool(const ggml_tensor * dst) {
+    const ggml_tensor * mask = dst->src[3];
+    while (mask && mask->view_src) {
+        mask = mask->view_src;
+    }
+    return mask && mask->op == GGML_OP_TOP_K_MASK && ggml_get_op_params_i32(mask, 1) != 0;
+}
+
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT || dst->op == GGML_OP_FLASH_ATTN_EXT_BANDED);
@@ -96,6 +107,9 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+    if (ggml_cuda_flash_attn_ext_f16_from_pool(dst)) {
+        return data; // K and V 0: launch_fattn takes the copies from the pool
+    }
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
@@ -1386,7 +1400,7 @@ void launch_fattn(
 ) {
     constexpr int ncols = ncols1 * ncols2;
 
-    ggml_cuda_qsa_topk_sparse_prepare(ctx, dst, use_sparse && ncols1 == 1);
+    ggml_cuda_qsa_topk_sparse_prepare(ctx, dst, use_sparse, ncols1);
 
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
@@ -1426,6 +1440,17 @@ void launch_fattn(
 
     const ggml_cuda_flash_attn_ext_f16_extra_data f16_extra =
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
+    // allocated first, so freed last: the pool frees in reverse order of allocation
+    ggml_cuda_pool_alloc<half> K_f16_pool(pool);
+    ggml_cuda_pool_alloc<half> V_f16_pool(pool);
+    if (ggml_cuda_flash_attn_ext_f16_from_pool(KQV)) {
+        if (need_f16_K && K->type != GGML_TYPE_F16) {
+            K_f16_pool.alloc(ggml_nelements(K));
+        }
+        if (need_f16_V && V->type != GGML_TYPE_F16 && !V_is_K_view) {
+            V_f16_pool.alloc(ggml_nelements(V));
+        }
+    }
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
     // the pool frees in reverse order of allocation: keep these in the order they are allocated
@@ -1503,8 +1528,8 @@ void launch_fattn(
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
-        GGML_ASSERT(f16_extra.K != 0);
-        half * K_f16 = (half *) f16_extra.K;
+        half * K_f16 = f16_extra.K != 0 ? (half *) f16_extra.K : K_f16_pool.get();
+        GGML_ASSERT(K_f16 != nullptr);
         if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
             const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
@@ -1546,8 +1571,8 @@ void launch_fattn(
             const size_t bs = ggml_blck_size(V->type);
             const size_t ts = ggml_type_size(V->type);
 
-            GGML_ASSERT(f16_extra.V != 0);
-            half * V_f16 = (half *) f16_extra.V;
+            half * V_f16 = f16_extra.V != 0 ? (half *) f16_extra.V : V_f16_pool.get();
+            GGML_ASSERT(V_f16 != nullptr);
             if (ggml_is_contiguously_allocated(V)) {
                 const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_cuda_fattn_get_to_fp16_rows(V->type) : nullptr;

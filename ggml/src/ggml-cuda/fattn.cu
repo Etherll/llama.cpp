@@ -611,12 +611,15 @@ bool ggml_cuda_flash_attn_ext_compact_mask_bits(
     const int ne30     = int(mask->ne[0]);
     const int n_words  = (ne30 + 31)/32;
     const int n_groups = (n_queries + ncols1 - 1)/ncols1;
-    const auto kernel_bits = ncols1 == 1       ? flash_attn_mask_to_sparse_bits<1, false> :
-                             n_queries % 8 != 0 ? flash_attn_mask_to_sparse_bits<8, true>  :
-                                                  flash_attn_mask_to_sparse_bits<8, false>;
-    const ggml_cuda_kernel_launch_params params_bits(dim3((ne30 + 255)/256, n_groups, mask->ne[3]), dim3(256, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(kernel_bits, params_bits, (const half *) mask->data, bits, ne30, n_words, n_queries, s31, s33);
-    CUDA_CHECK(cudaGetLastError());
+    // a tiered cache fills the bits from its picks and writes the mask only at the listed cells
+    if (!ggml_cuda_qsa_topk_sparse_bits(mask, bits, n_queries, ncols1, n_words, stream)) {
+        const auto kernel_bits = ncols1 == 1       ? flash_attn_mask_to_sparse_bits<1, false> :
+                                 n_queries % 8 != 0 ? flash_attn_mask_to_sparse_bits<8, true>  :
+                                                      flash_attn_mask_to_sparse_bits<8, false>;
+        const ggml_cuda_kernel_launch_params params_bits(dim3((ne30 + 255)/256, n_groups, mask->ne[3]), dim3(256, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(kernel_bits, params_bits, (const half *) mask->data, bits, ne30, n_words, n_queries, s31, s33);
+        CUDA_CHECK(cudaGetLastError());
+    }
     const ggml_cuda_kernel_launch_params params_idx(dim3(n_groups, mask->ne[3], 1), dim3(256, 1, 1), 0, stream);
     ggml_cuda_kernel_launch(flash_attn_sparse_bits_to_indices, params_idx, (const uint32_t *) bits, indices, counts, n_words, n_kv_max);
     CUDA_CHECK(cudaGetLastError());

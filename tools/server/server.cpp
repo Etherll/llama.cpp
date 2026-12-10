@@ -17,6 +17,7 @@
 #include <atomic>
 #include <clocale>
 #include <exception>
+#include <filesystem>
 #include <mutex>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
@@ -138,6 +139,37 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_batch = params.n_ubatch;
         }
 
+        // a tiered KV cache serves one sequence: with four auto slots it never engages. --kv-tier on (LLAMA_TKV_HOT=1|on)
+        // asks for it, so auto slots become 1; 'auto' keeps the slots (it tiers only where it can) and says what it needs
+        const char * tkv_hot = getenv("LLAMA_TKV_HOT");
+        const bool   tkv_on  = tkv_hot != nullptr && (atoll(tkv_hot) != 0 || strcmp(tkv_hot, "on") == 0);
+        const bool   tkv_au  = tkv_hot != nullptr && strcmp(tkv_hot, "auto") == 0;
+        if (params.n_parallel < 0 && tkv_on) {
+            SRV_INF("%s", "n_parallel is set to auto and --kv-tier is on, using n_parallel = 1 (the tiered KV cache serves one slot)\n");
+
+            params.n_parallel = 1;
+        } else if (params.n_parallel < 0 && tkv_au) {
+            // four untiered slots where their plain cache fits the device as placed; otherwise one slot, so the cache
+            // tiers instead of the fit moving weights off the GPU (round 15, -c 1048576: four slots put the experts in
+            // host memory, 980 tok/s prefill and 57 tok/s decode at 560K against 7,900 and 167 with one tiered slot)
+            bool fits4 = true;
+            const auto paths = params.model.get_paths();
+            if (role_type == SERVER_ROLE_INSTANCE && params.fit_params && !paths.empty() && std::filesystem::exists(paths[0])) {
+                common_params p4 = params;
+                p4.n_parallel = 4;
+                p4.kv_unified = true;
+                llama_model_params   mp4 = common_model_params_to_llama(p4);
+                llama_context_params cp4 = common_context_params_to_llama(p4);
+                fits4 = common_fit_untiered_fits(paths, &mp4, &cp4, params.fit_params_target.data(), nullptr, GGML_LOG_LEVEL_ERROR);
+            }
+            if (!fits4) {
+                SRV_INF("%s", "--kv-tier auto with n_parallel auto: four untiered slots do not fit in device memory, using n_parallel = 1 so the KV cache tiers\n");
+
+                params.n_parallel = 1;
+            } else {
+                SRV_INF("%s", "--kv-tier auto with n_parallel auto (4 slots): the KV cache stays untiered; set -np 1 to let it tier\n");
+            }
+        }
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 

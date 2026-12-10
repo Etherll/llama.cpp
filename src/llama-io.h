@@ -17,6 +17,9 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // true when the writer only counts bytes (a size query): a source may then skip gathering the data it writes
+    virtual bool counting() const { return false; }
+
     void write_string(const std::string & str);
 };
 

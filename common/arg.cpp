@@ -2799,8 +2799,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-tier"}, "on|off|auto",
         "tiered KV cache (experimental, Qwen4 sparse attention on CUDA, -np 1): the cache lives in host memory and the GPU keeps a\n"
-        "fixed region of about 1.5 GB, which frees VRAM for large context windows (it tiers only above about 138K)\n"
-        "'on' warns when a setting blocks the tier (-np above 1, no flash attention), 'auto' only notes it; a window\n"
+        "region of about 1.4 GB (unless experts are in host memory, --fit grows it into free VRAM above -c 256K), which frees VRAM for\n"
+        "large context windows (it tiers only above about 133K)\n"
+        "'on' warns when a setting blocks the tier (-np above 1, no flash attention), 'auto' only notes it, and with experts\n"
+        "in host memory and no MoE cache 'auto' stays untiered where the plain cache fits (it decodes faster); a window\n"
         "too small to gain stays untiered either way (default: off, or the LLAMA_TKV_HOT variable)",
         [](common_params &, const std::string & value) {
             if (is_truthy(value)) {

@@ -84,7 +84,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-     const llama_kv_cache * tkv_attn) :
+     const llama_kv_cache * tkv_attn,
+                 uint32_t   tkv_n_ubatch) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -112,7 +113,7 @@ llama_kv_cache::llama_kv_cache(
         // --kv-tier sets it: "1" (on), "auto" (on where it tiers, quietly untiered elsewhere), "0" (off)
         const char * env = getenv("LLAMA_TKV_HOT");
         const bool tkv_auto = env != nullptr && strcmp(env, "auto") == 0;
-        const bool tkv_on   = env != nullptr && (tkv_auto || atoll(env) != 0);
+        const bool tkv_on   = env != nullptr && (tkv_auto || strcmp(env, "on") == 0 || atoll(env) != 0);
         const ggml_log_level lvl_skip = tkv_auto ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_WARN;
         const bool is_idx = strcmp(name_tag, "idx_") == 0;
         if (tkv_attn && tkv_attn->tkv_enabled() && is_idx && offload && n_stream == 1 && n_seq_max == 1 && !other && hparams.indexer_kpool == 4 && idxc_ring == 0) {
@@ -129,7 +130,7 @@ llama_kv_cache::llama_kv_cache(
             }
         }
         // one sequence: the mask op reads a pick as the group of the same index, which holds only while the cells of one
-        // sequence are its positions in order; the spill area of a decode step holds 4 rows of 512 picks
+        // sequence are its positions in order; the smallest spill area (8,192 cells) holds a 4-row step of 512 picks per row
         // a no_alloc cache (the --fit measurement) gets the same layout and graph without the tier itself (tkv stays null),
         // so the measured device memory and compute buffers are those of the tiered cache
         if (tkv_on && !is_idx && !is_indexer && offload && n_stream == 1 && !other && !v_trans && hparams.indexer_kpool == 4 &&
@@ -165,16 +166,23 @@ llama_kv_cache::llama_kv_cache(
             const char * env_ring    = getenv("LLAMA_TKV_RING");
             const char * env_scratch = getenv("LLAMA_TKV_SCRATCH");
             // a prefill ubatch must fit in the ring with one more group (tkv_ub_limit): 2304 holds a 2048-token ubatch,
-            // a 2048-cell ring split every 2048-token batch into 2044 + 4 tokens
-            const uint32_t ring    = GGML_PAD((uint32_t) (env_ring    ? atoll(env_ring)    : 2304),   256);
-            const uint32_t scratch = GGML_PAD((uint32_t) (env_scratch ? atoll(env_scratch) : 65536), 8192);
+            // a 2048-cell ring split every 2048-token batch into 2044 + 4 tokens; a larger ubatch gets a larger ring
+            const uint32_t ring_def = std::max<uint32_t>(2304, GGML_PAD(tkv_n_ubatch + 256, 256));
+            const uint32_t ring    = GGML_PAD((uint32_t) (env_ring    ? atoll(env_ring)    : ring_def), 256);
+            // round 9 (E9): 112K cache + 16K spill pulls 39% fewer bytes at 560K than 64K + 64K in the same region; from
+            // -c 524288 (where --fit grows the prefix unless it has no room, as with MTP) 24K: 16K overflowed once in a
+            // 560K prompt with MTP, 24K did not at the same speed (round 12)
+            const uint32_t scratch_def = kv_size >= 524288 ? 24576 : 16384;
+            const uint32_t scratch = GGML_PAD((uint32_t) (env_scratch ? atoll(env_scratch) : scratch_def), 8192);
             const char * env_cache  = getenv("LLAMA_TKV_CACHE");
             const uint32_t cache  = GGML_PAD((uint32_t) (env_cache  ? atoll(env_cache)  : 16384), 256);
             // one K and one V tensor for all layers: a region [ring | cache | spill] per layer (the layout is defined
             // in ggml-tkv), a ubatch addresses a prefix of its layer's region
             const char * env_pcache = getenv("LLAMA_TKV_PCACHE");
-            const uint32_t pcache = GGML_PAD((uint32_t) (env_pcache ? atoll(env_pcache) : 65536), cache);
-            const uint32_t region = ring + 4*512*4 + pcache + scratch;
+            const uint32_t pcache = GGML_PAD((uint32_t) (env_pcache ? atoll(env_pcache) : 114688), cache);
+            // decode steps address the same window as larger ubatches, with the same mapping, so they hit every group a
+            // prompt placed (the list path reads only the listed cells, the window costs them nothing)
+            const uint32_t region = ring + pcache + scratch;
             const uint32_t hot = region;
             // the layers share one K and one V tensor (a cache without V, MLA, is not tiered), the mask op copies rows in
             // 4-byte words and keeps a 64-bit layer mask
@@ -208,6 +216,13 @@ llama_kv_cache::llama_kv_cache(
                             __func__, tier_mib, plain_mib);
                 }
                 tkv_hot     = hot;
+                // the list (decode) and tile (prefill) paths keep a bitmap of the window in shared memory: 48 KiB less
+                // 1,088 bytes on the list path (qsa-topk-sparse.cu), the smaller of the two
+                constexpr uint32_t bitmap_cells = (48*1024 - 1024 - 64)/4*32;
+                if (!no_alloc && region > bitmap_cells) {
+                    LLAMA_LOG_WARN("%s: LLAMA_TKV_HOT: a window of %u cells is past the shared-memory bitmap of the list and tile paths "
+                            "(%u cells): attention takes the dense mask, slower; lower LLAMA_TKV_PCACHE\n", __func__, region, bitmap_cells);
+                }
                 // LLAMA_TKV_CHUNK: unset adapts the attention chunk, 0 shrinks the ubatch instead, n > 1 fixes the chunk (at least 32)
                 const char *    env_chunk = getenv("LLAMA_TKV_CHUNK");
                 const long long chunk_set = env_chunk ? atoll(env_chunk) : -1;
@@ -228,6 +243,9 @@ llama_kv_cache::llama_kv_cache(
         } else if (tkv_on && !is_idx && !is_indexer && !no_alloc && !other && hparams.indexer_kpool == 4) {
             llama_log_internal(lvl_skip, "%s: LLAMA_TKV_HOT ignored: the tiered cache needs one sequence (-np 1), an offloaded cache with flash attention "
                     "and an indexer top-k of at most 2048\n", __func__);
+        } else if (tkv_on && !is_idx && !is_indexer && !no_alloc && !other) {
+            llama_log_internal(lvl_skip, "%s: LLAMA_TKV_HOT ignored: the tiered cache needs a model with sparse attention over 4-token pools "
+                    "(Qwen4)\n", __func__);
         }
     }
 
@@ -455,7 +473,6 @@ llama_kv_cache::llama_kv_cache(
         tp.k_dev     = layers[0].k->data;
         tp.v_dev     = layers[0].v->data;
         tkv = tkv_api->create(&tp);
-        tkv_dec   = (uint32_t) tp.n_dec;
         tkv_fixed = (uint32_t) tp.n_fixed;
         tkv_cache_base = (uint32_t) tp.n_cache_base;
         tkv_spill_min  = (uint32_t) tp.n_spill_min;
@@ -641,11 +658,17 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
+    // TKV: the first cell a truncation (p1 unbounded) frees, the cells of one sequence are its positions in order
+    int64_t tkv_cut = -1;
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
 
         const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
+        if (new_head != cells.size()) {
+            tkv_cut = new_head;
+        }
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -675,12 +698,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+            if (new_head != cells.size()) {
+                tkv_cut = new_head;
+            }
         }
     }
 
     // TKV: an emptied cache forgets what its device cache held (see forget), so the next prompt runs as on a fresh one.
-    // A partial removal (a kept prefix, a rejected draft) keeps it: the copies of groups that get rewritten are dropped
-    // as their cells are written again
+    // A truncation (a kept prefix, a rejected draft) keeps it, minus the cut groups (drop_from)
     if (tkv != nullptr) {
         uint32_t n_used = 0;
         for (uint32_t s = 0; s < n_stream; ++s) {
@@ -689,6 +714,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         if (n_used == 0) {
             tkv_api->forget(tkv);
             tkv_ub_cap = 0;
+        } else if (tkv_cut >= 0 && p1 == std::numeric_limits<llama_pos>::max()) {
+            tkv_api->drop_from(tkv, tkv_cut);
         }
     }
 
@@ -1546,25 +1573,38 @@ int64_t llama_kv_cache::tkv_map_cell(int64_t cell) const {
     return tkv_api->map_write(tkv, cell);
 }
 
-uint32_t llama_kv_cache::tkv_ub_limit(uint32_t n_ubatch) {
+uint32_t llama_kv_cache::tkv_ub_limit(uint32_t n_ubatch, uint32_t n_tokens) {
     if (tkv == nullptr) {
         return n_ubatch;
     }
+    // attention chunks stay at most 2048 rows: a larger ubatch (a ring sized for it) streams the weights once for more
+    // tokens, while the dense mask of a chunk, rows x n_kv, keeps the size of a 2048-row one
+    const uint32_t ub_top = tkv_chunked ? std::min<uint32_t>(n_ubatch, 2048) : n_ubatch;
     if (tkv_ub_cap == 0) {
-        tkv_ub_cap = n_ubatch;
+        tkv_ub_cap = ub_top;
     }
-    // the union of the picks of a ubatch grows with the context and with the ubatch: halve early, grow back slowly
-    // the groups a ubatch picks outside the ring go to the cache, and to the spill area when their set is taken.
-    // Halve the ubatch while there is room left; double it only if the spill area held the groups that could add
+    // the groups a ubatch picks outside the ring go to the cache, and to the spill area when their set is taken; the
+    // union of the picks grows with the context and with the ubatch: halve while the spill area still has room
     int n_union = 0;
     const int peak = tkv_api->take_peak(tkv, &n_union); // spill cells
     const uint32_t cap_prev = tkv_ub_cap;
-    if (peak >= 0) {
-        if (5*(uint64_t) peak > 4*(uint64_t) tkv_scratch) {
-            tkv_ub_cap = std::max<uint32_t>(32, tkv_ub_cap/2);
-        } else if (5*((uint64_t) peak + n_union) < 2*(uint64_t) tkv_scratch) {
-            tkv_ub_cap = std::min<uint32_t>(n_ubatch, tkv_ub_cap*2);
-        }
+    // while the context with this ubatch fits in the cache prefix, every group has a way of its own and nothing spills
+    // (get_n_kv): full chunks, also after a truncation of a longer context that had halved them
+    const uint32_t used = v_cells[0].used_max_p1();
+    if (GGML_PAD(used + n_ubatch, 8192) < tkv_pcache) {
+        tkv_ub_cap = ub_top;
+    } else if (n_tokens > ub_top/2 && GGML_PAD(used, 8192) < tkv_pcache &&
+            GGML_PAD(used + std::min(n_tokens, n_ubatch), 8192) >= tkv_pcache && tkv_pcache <= 114688) {
+        // this batch's tokens cross the prefix, and more than a halved chunk of them (decided from the cells and the
+        // batch alone, so a restore, a truncation or a decode step near the prefix cannot leave it pending): with the default prefix a full chunk's union passes the prefix right at the crossing, where the groups also
+        // move to shared sets (set_shift), and spilled 24-32K cells there (round 12, MTP at 560K: two overflows of a
+        // 24K spill area, none from a halved chunk); a grown prefix is passed by the union only later, where the
+        // halving rule below catches it (halving at the crossing cost 2.5% at -c 524288)
+        tkv_ub_cap = std::max<uint32_t>(32, ub_top/2);
+    } else if (peak >= 0 && 5*(uint64_t) peak > 4*(uint64_t) tkv_scratch) {
+        // halve only: no rule from the union predicted the spill of a doubled chunk (round 9: a 72K union in a 160K
+        // cache spilled 0.9K cells, doubled 17.4K, an overflow), and a halving lasts until the context fits the cache
+        tkv_ub_cap = std::max<uint32_t>(32, tkv_ub_cap/2);
     }
     if (tkv_ub_cap != cap_prev) {
         LLAMA_LOG_WARN("%s: TKV: %s %u -> %u (%d spill cells of %u, %d cells picked)\n", __func__,
@@ -1578,10 +1618,7 @@ uint32_t llama_kv_cache::tkv_ub_limit(uint32_t n_ubatch) {
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     if (tkv != nullptr) {
-        // decode steps address a narrow window of the device cells, the mask ops scale with it
-        if (sinfo.size() <= 4) {
-            return tkv_dec;
-        }
+        // every ubatch, decode steps included, addresses a prefix of its layer's region sized to the context
         // larger ubatches: the groups that spill cannot outnumber the cells in use
         const uint32_t used = v_cells[sinfo.strm[0]].used_max_p1();
         // while the context fits in the cache, a prefix of it as large as the context and a small spill area
@@ -3019,6 +3056,17 @@ void llama_kv_cache::state_write_data_tiered(llama_io_write_i & io, const cell_r
     for (const auto & r : cr.data) {
         const uint32_t c01[2] = { r.first, r.second };
         io.write(c01, sizeof(c01));
+    }
+
+    // a size query: the bytes follow from the ranges, so gather nothing (the tiered rows live in host memory and the
+    // server asks for the size before every prompt-cache save)
+    if (io.counting()) {
+        uint64_t n_cells = 0;
+        for (const auto & r : cr.data) {
+            n_cells += r.second - r.first;
+        }
+        io.write(nullptr, n_layer*n_cells*(row_k + row_v));
+        return;
     }
 
     if (tkv) {

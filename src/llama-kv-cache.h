@@ -119,7 +119,9 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
         // TKV: the attention cache a compact indexer cache is paired with (built first), or null
-        const llama_kv_cache *  tkv_attn = nullptr);
+        const llama_kv_cache *  tkv_attn = nullptr,
+        // TKV: the context's ubatch, so the ring can hold one (0: the default ring)
+                     uint32_t   tkv_n_ubatch = 0);
 
     ~llama_kv_cache();
 
@@ -136,10 +138,17 @@ public:
     // ring row of a cell this ubatch reads but does not write (its group is one the ubatch writes): no side effects
     int64_t tkv_ring_row(int64_t cell) const { return (cell/4 % (tkv_ring/4))*4 + cell % 4; }
     // prefill ubatch size that keeps the picked groups of a ubatch inside the device scratch area
-    uint32_t tkv_ub_limit(uint32_t n_ubatch);
+    uint32_t tkv_ub_limit(uint32_t n_ubatch, uint32_t n_tokens);
     // rows per attention chunk of a prefill ubatch, 0 for one chunk: chunks keep the picks inside the spill area
     // while the ubatch stays large for the weights (LLAMA_TKV_CHUNK=0 shrinks the ubatch instead)
-    uint32_t tkv_chunk() const { return tkv != nullptr && tkv_chunked ? (tkv_chunk_fixed ? tkv_chunk_fixed : tkv_ub_cap) : 0; }
+    // the reserve (before the first prefill ubatch) and the --fit measurement (no tier) take the largest chunk the
+    // runtime uses, 2048 rows: a -ub 4096 graph unchunked reserved a mask twice as large as any chunk's (round 10)
+    uint32_t tkv_chunk() const {
+        if (tkv_hot == 0 || !tkv_chunked) {
+            return 0;
+        }
+        return tkv_chunk_fixed ? tkv_chunk_fixed : (tkv != nullptr && tkv_ub_cap > 0 ? tkv_ub_cap : 2048);
+    }
 
     //
     // llama_memory_i
@@ -341,7 +350,6 @@ private:
     const struct ggml_tkv_api * tkv_api = nullptr;
     void *   tkv     = nullptr;
     uint32_t tkv_hot = 0;
-    uint32_t tkv_dec = 0; // cells a small ubatch addresses
     uint32_t tkv_ring = 0; // ring cells of one layer in the shared device tensor
     uint32_t tkv_cache = 0, tkv_pcache = 0, tkv_scratch = 0; // decode cache, whole cache and spill cells of one layer
     uint32_t tkv_fixed = 0;     // cells of a layer's region before the spill area

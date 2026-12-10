@@ -159,16 +159,28 @@ void ggml_cuda_top_k_mask_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // ---------------------------------------------------------------------------------------------------------------------
 // TKV (experiment): tiered KV cache, see ggml-tkv.h
 //
-// Device K/V tensor (shared by all layers): [ ring of layer 0 | ring of layer 1 | ... | scratch ]
-//   ring     the most recent cells of a layer, written by SET_ROWS: cell c of group g sits at 4*(g % n_ring) + c % 4
-//   scratch  the picked groups that are not in the ring, pulled from the host store right before the attention
-// Per attention layer the mask op runs three kernels, with no host involvement and no stream sync:
-//   fill     -inf mask rows, the tail cells of the ring, a fresh epoch
-//   claim    one block per pick: the first block to claim a group takes a scratch slot and copies the group from the
-//            mapped host store (the others of that group, in any row, see the claim and leave)
-//   mark     unmask the cells of every pick
+// Device K/V tensors (shared by all tiered layers), one region per layer:
+//   [ ring | cache (4-way sets of 4-cell groups) | spill ]
+//   ring     the most recent cells of the layer, written by SET_ROWS: cell c of group g sits at 4*(g % (n_ring/4)) + c % 4
+//   cache    groups pulled by earlier steps; every ubatch, decode included, addresses a prefix sized to the context (up to n_pcache)
+//   spill    the picked groups of this step that found no way in the cache
+// Per attention layer (or per chunk of its rows) the mask op runs these kernels, with no host involvement and no stream
+// sync:
+//   fill     -inf mask rows, the tail cells of the ring, stamp the cached groups this step picks (skipped on the list
+//            and tile paths)
+//   claim    flag each picked group that is in neither the ring nor the cache, once, and the highest flagged group;
+//            it also stamps the cached groups it sees (fill's stamping, needed where fill is skipped)
+//   place    one warp per set: the flagged groups take free ways in ascending group order
+//   spill    one block: the groups left without a way take spill slots in ascending group order (past the end: overflow)
+//   pull     copy the queued groups from the mapped host store
+//   mark     unmask the cells of every pick, then advance the epoch
+//   list     instead of mark when the #520 sparse plan takes the node (<= 16 rows): ascending cell lists per row, the
+//            same cells mark would unmask, and the same epoch and status closing (ggml_cuda_tkv_lists)
+//   tiles    instead of fill and mark when the attention gathers 8-query tiles (a prefill chunk, window <= ~384K
+//            cells): the tile bitmaps of the attention's compaction, from the placed picks, and the mask written only
+//            in the groups a tile lists, with mark's closing (ggml_cuda_tkv_bits)
 // The host only maintains the rings: once per ubatch, before its graph, it flushes ring groups that are about to be
-// overwritten into the host store.
+// overwritten into the host store and loads groups that come back to the ring.
 // ---------------------------------------------------------------------------------------------------------------------
 #include "ggml-tkv.h"
 
@@ -189,8 +201,12 @@ void ggml_cuda_top_k_mask_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 #define TKV_ST_ROWS     1     // most rows of a step since the last read
 #define TKV_ST_SPILL    80    // + layer: most spill slots a step used since the last read
 #define TKV_ST_UNION    144   // + layer: most distinct groups outside the ring a step picked since the last read
-#define TKV_WAYS        4     // ways of a cache set
+#define TKV_WAYS_LOG2   2
+#define TKV_WAYS        (1 << TKV_WAYS_LOG2) // ways of a cache set (round 11: 8 spilled more at 560K and overflowed)
 #define TKV_SPILL_MIN   8192  // spill cells of a larger ubatch while the context fits in the cache
+#define TKV_ST_PULLS    208   // 64-bit: groups pulled from the host store since the last report (LLAMA_TKV_STATS)
+#define TKV_ST_REPULL   212   // 64-bit: pulls of groups the layer's previous chunk had in its spill area (G4's ceiling)
+#define TKV_ST_OPS      210   // 64-bit: mask ops since the last report
 #define TKV_ST_WORDS    256
 
 struct tkv_ring_op {
@@ -203,7 +219,7 @@ struct tkv_ring_op {
 struct tkv_state {
     int     n_layers = 0;
     size_t  row_k = 0, row_v = 0, group_bytes = 0;
-    int64_t n_cells = 0, n_groups = 0, n_ring_cells = 0, n_cache = 0, n_pcache = 0, n_scratch = 0, pcache_base = 0, cache_base = 0, spill_base = 0, n_total = 0, n_dec = 0, n_region = 0;
+    int64_t n_cells = 0, n_groups = 0, n_ring_cells = 0, n_cache = 0, n_pcache = 0, n_scratch = 0, pcache_base = 0, cache_base = 0, spill_base = 0, n_total = 0, n_region = 0;
     int32_t *  dtag_dev = nullptr; // [layer][slot] group of a decode cache slot
     uint32_t * duse_dev = nullptr; // [layer][slot] epoch of its last use
     bool flush_tags = false;
@@ -234,6 +250,7 @@ struct tkv_state {
     int64_t chunk_groups = 0;
     int64_t g_hi     = -1;      // highest group written
     std::vector<void *> pinned;
+    std::vector<size_t> pinned_from; // byte offset in its layer of each registration (they run in commit order)
 
     int32_t *  status    = nullptr; // mapped
     uint32_t * mark_dev  = nullptr; // [n_groups] epoch of the last claim
@@ -246,16 +263,25 @@ struct tkv_state {
     int64_t peak_groups = -1;
     int64_t peak_union  = 0;
     bool    drop_peak   = false; // forgotten: the next take_peak reports no peak
+    int     last_il     = -1;    // layer of the last mask op (stats: a chunk after one of its own layer)
     uint64_t n_overflow = 0;
 
     // the store holds every group of a layer at its index
     char * cold_ptr(int il, int64_t g) const { return cold + (size_t) il*cold_stride + (size_t) g*group_bytes; }
 };
 
+// LLAMA_TKV_STATS=1: count pulled groups and mask ops on the device, report them at each forget (off: the kernels
+// skip the counters)
+static bool tkv_stats_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_TKV_STATS"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 // the caches by id - 1, a context of a draft model has its own
 static std::vector<tkv_state *> g_tkvs;
 
-// lazy store: pin the groups up to g, and one chunk beyond, as the picks of an indexer may run past the written cells
+// lazy store: pin the groups up to g and 4096 groups beyond, in whole chunks, as the picks of an indexer may run past
+// the written cells
 static size_t tkv_round_up(size_t x, size_t n) { return (x + n - 1)/n*n; }
 
 // pin bytes [from, to) of every layer; returns the registrations, empty if one failed (those are undone)
@@ -291,6 +317,7 @@ static bool tkv_commit(tkv_state * s, int64_t g) {
             return false;
         }
         s->pinned.insert(s->pinned.end(), regs.begin(), regs.end());
+        s->pinned_from.insert(s->pinned_from.end(), regs.size(), s->commit);
         s->commit = want;
     }
     GGML_LOG_DEBUG("%s: tiered KV: %.1f MiB of host memory pinned\n", __func__, (double) s->n_layers*s->commit/1048576.0);
@@ -314,15 +341,13 @@ static void * tkv_create(ggml_tkv_params * p) {
     s->n_ring       = (int32_t) (p->n_ring/TKV_KPOOL);
     s->n_scratch    = p->n_scratch;
     s->n_cache      = p->n_cache;
-    // a layer's region: ring, spill slots of a decode step, cache, spill area of larger ubatches. The sets of the cache
-    // are laid out in order and a decode step uses the first ones: a group's set there is its set in the whole cache
-    // whenever that one lies in the prefix, so both kinds of ubatch share the entries of the prefix
+    // a layer's region: ring, cache, spill area. Every ubatch, decode steps included, addresses a prefix of the cache
+    // sized to the context with the same set mapping, so a decode step hits every group a prompt placed
     s->n_pcache     = p->n_pcache;
-    s->cache_base   = p->n_ring + TKV_R_MAX*TKV_TOP_MAX*TKV_KPOOL;
-    s->n_dec        = s->cache_base + p->n_cache;
+    s->cache_base   = p->n_ring;
     s->spill_base   = s->cache_base + p->n_pcache;
     s->n_region     = s->spill_base + p->n_scratch;
-    GGML_ASSERT(s->n_dec % 256 == 0 && s->n_region % 256 == 0);
+    GGML_ASSERT(s->n_region % 256 == 0);
     p->n_fixed = s->spill_base;
     p->n_cache_base = s->cache_base;
     p->n_spill_min  = TKV_SPILL_MIN;
@@ -332,7 +357,6 @@ static void * tkv_create(ggml_tkv_params * p) {
     GGML_ASSERT(s->row_k % 4 == 0 && s->row_v % 4 == 0);
     s->k_dev = (char *) p->k_dev;
     s->v_dev = (char *) p->v_dev;
-    p->n_dec = s->n_dec;
 
     s->ring_owner.assign(s->n_ring, -1);
     s->ring_dirty.assign(s->n_ring, 0);
@@ -408,8 +432,8 @@ static void * tkv_create(ggml_tkv_params * p) {
     }
 
     GGML_LOG_INFO("%s: tiered KV: %d layers, %lld cells in %.1f MiB of %shost memory; device: %lld ring cells per layer + %lld scratch cells "
-            "(%.1f MiB), decode window %lld cells\n", __func__, s->n_layers, (long long) s->n_cells, (double) s->n_layers*s->n_groups*s->group_bytes/1048576.0, s->lazy ? "lazily pinned " : "pinned ",
-            (long long) s->n_ring_cells, (long long) s->n_scratch, s->n_total*(s->row_k + s->row_v)/1048576.0, (long long) s->n_dec);
+            "(%.1f MiB)\n", __func__, s->n_layers, (long long) s->n_cells, (double) s->n_layers*s->n_groups*s->group_bytes/1048576.0, s->lazy ? "lazily pinned " : "pinned ",
+            (long long) s->n_ring_cells, (long long) s->n_scratch, s->n_total*(s->row_k + s->row_v)/1048576.0);
 
     size_t slot = 0;
     while (slot < g_tkvs.size() && g_tkvs[slot] != nullptr) {
@@ -471,19 +495,9 @@ static bool tkv_take_overflow(tkv_state * s) {
 
 static int tkv_take_peak(void * h, int * n_union) {
     auto * s = (tkv_state *) h;
-    // the last ubatch reports when the device is done with it
-    CUDA_CHECK(cudaDeviceSynchronize());
+    // no device wait here (round 14): the peaks are those pre_graph collected after its own wait, so the ubatch before
+    // the last one decides; the host then builds the next graph while the device still runs the last one
     int64_t peak = s->peak_groups;
-    if (s->status[TKV_ST_ROWS] > TKV_R_MAX) {
-        for (int il = 0; il < s->n_layers; ++il) {
-            peak = std::max<int64_t>(peak, s->status[TKV_ST_SPILL + il]);
-            s->peak_union = std::max<int64_t>(s->peak_union, s->status[TKV_ST_UNION + il]);
-            // counted, the same step is not counted again by the next call or by the next graph
-            s->status[TKV_ST_SPILL + il] = 0;
-            s->status[TKV_ST_UNION + il] = 0;
-        }
-    }
-    s->status[TKV_ST_ROWS] = 0;
     if (s->drop_peak) {
         // the steps counted, and an overflow of its last ubatch, belong to the prompt before the cache was emptied
         tkv_take_overflow(s);
@@ -728,9 +742,9 @@ static __device__ __forceinline__ void tkv_queue(const int32_t p, const int64_t 
 // the same groups in the same rows on every run, and the attention sums them in the same order
 static __global__ void tkv_claim_kernel(
         const int32_t * top_k, const float * score, const int32_t * ring_owner, uint32_t * mark, int32_t * cnt,
-        const int32_t * tag, uint32_t * miss, uint32_t * ovf,
+        const int32_t * tag, uint32_t * use, uint32_t * miss, uint32_t * ovf,
         const int n_top, const int64_t n_all, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
-        const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1) {
+        const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1, const bool count_repull) {
     const int64_t idx = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (idx >= n_all) {
         return;
@@ -752,7 +766,10 @@ static __global__ void tkv_claim_kernel(
         const int base = ((p >> set_shift) % n_sets)*TKV_WAYS;
 #pragma unroll
         for (int w = 0; w < TKV_WAYS; ++w) {
-            hit = hit || tag[base + w] == p;
+            if (tag[base + w] == p) {
+                hit = true;
+                use[base + w] = epoch; // no claim of this step evicts it (the fill kernel stamps it too, when it runs)
+            }
         }
     }
     if (atomicExch(&mark[p], epoch) == epoch) {
@@ -761,6 +778,9 @@ static __global__ void tkv_claim_kernel(
     atomicAdd(&cnt[3], 1); // distinct groups outside the ring
     if (hit) {
         return;
+    }
+    if (count_repull && ovf[p] == epoch - 1) {
+        atomicAdd(&cnt[7], 1); // the chunk before, of this layer, spilled it: a pull kept spill slots would save
     }
     atomicMax(&cnt[6], p + 1); // the placement scans the groups below the highest flagged one, not the capacity
     if (n_sets > 0) {
@@ -867,7 +887,39 @@ static __global__ void tkv_spill_kernel(
     }
 }
 
-// the blocks share the queued pulls: each copies a group from the mapped host store
+// the blocks share the queued pulls: each copies a group from the mapped host store. 16-byte words, every load of a
+// thread issued before its stores: a pull waits on PCIe latency, not bandwidth (rows of 16-byte multiples only)
+#define TKV_PULL_V4 3
+static __global__ void tkv_pull_kernel_v4(
+        const int32_t * cnt, const int32_t * work, const int4 * cold, int4 * k_dst, int4 * v_dst,
+        const int64_t group_v4, const int v4_k, const int row_v4_k, const int row_v4_v) {
+    const int n = cnt[2];
+    for (int j = blockIdx.x; j < n; j += gridDim.x) {
+        const int64_t p  = work[2*j + 0];
+        const int64_t c0 = work[2*j + 1];
+        const int4 * src = cold + p*group_v4;
+        int4 * kd = k_dst + c0*row_v4_k;
+        int4 * vd = v_dst + c0*row_v4_v;
+        int4 r[TKV_PULL_V4];
+#pragma unroll
+        for (int u = 0; u < TKV_PULL_V4; ++u) {
+            const int k = threadIdx.x + u*blockDim.x;
+            if (k < group_v4) {
+                r[u] = src[k];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < TKV_PULL_V4; ++u) {
+            const int k = threadIdx.x + u*blockDim.x;
+            if (k < v4_k) {
+                kd[k] = r[u];
+            } else if (k < group_v4) {
+                vd[k - v4_k] = r[u];
+            }
+        }
+    }
+}
+
 static __global__ void tkv_pull_kernel(
         const int32_t * cnt, const int32_t * work, const uint32_t * cold, uint32_t * k_dst, uint32_t * v_dst,
         const int64_t group_words, const int words_k, const int words_v, const int row_words_k, const int row_words_v) {
@@ -894,7 +946,7 @@ static __global__ void tkv_mark_kernel(
         int32_t * status, half * dst,
         const int n_top, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
         const int64_t ring_base, const int64_t cache_base, const int64_t spill_base, const int64_t n_kv, const int il,
-        const int64_t sd1, const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1) {
+        const int64_t sd1, const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1, const bool stats) {
     const int r = blockIdx.x;
     half * dst_row = dst + r*sd1;
     if (r == 0 && threadIdx.x == 0) {
@@ -903,6 +955,12 @@ static __global__ void tkv_mark_kernel(
         status[TKV_ST_UNION  + il] = max(status[TKV_ST_UNION + il], cnt[3]);
         cnt[3] = 0;
         status[TKV_ST_ROWS]        = max(status[TKV_ST_ROWS], (int32_t) gridDim.x);
+        if (stats) {
+            *(unsigned long long *) (status + TKV_ST_PULLS) += (unsigned long long) cnt[2];
+            *(unsigned long long *) (status + TKV_ST_OPS)   += 1ull;
+            *(unsigned long long *) (status + TKV_ST_REPULL) += (unsigned long long) cnt[7];
+        }
+        cnt[7] = 0;
         cnt[0] = 0;
         cnt[2] = 0;
         cnt[5] = 0;
@@ -947,7 +1005,342 @@ static __global__ void tkv_mark_kernel(
     }
 }
 
+// the cell a live pick of a row occupies after this step's placement, or -1 (dead, not placed, or past the window)
+static __device__ __forceinline__ int64_t tkv_pick_cell(
+        const int32_t p, const int32_t * ring_owner, const int32_t * slot_of, const int32_t * tag,
+        const int n_ring, const int n_sets, const int set_shift,
+        const int64_t ring_base, const int64_t cache_base, const int64_t spill_base, const int64_t n_kv) {
+    int64_t c0 = -1;
+    const int rs = p % n_ring;
+    if (ring_owner[rs] == p) {
+        c0 = ring_base + (int64_t) rs*TKV_KPOOL;
+    } else {
+        if (n_sets > 0) {
+            const int base = ((p >> set_shift) % n_sets)*TKV_WAYS;
+#pragma unroll
+            for (int w = 0; w < TKV_WAYS; ++w) {
+                if (tag[base + w] == p) {
+                    c0 = cache_base + (int64_t) (base + w)*TKV_KPOOL;
+                }
+            }
+        }
+        if (c0 < 0) {
+            const int32_t slot = slot_of[p];
+            if (slot < 0) {
+                return -1;
+            }
+            c0 = spill_base + (int64_t) slot*TKV_KPOOL;
+        }
+    }
+    return c0 + TKV_KPOOL > n_kv ? -1 : c0; // the mark kernel flags the overflow
+}
+
+// G5, an attention over 8-query tiles: one block per query ORs the cells it can see (its placed picks and its tail
+// cells, the cells the dense mask would leave finite) into its tile's bitmap, the first pass of the attention's
+// mask compaction done from the picks instead of a scan of the dense mask
+static __global__ void tkv_tile_bits_kernel(
+        const int32_t * top_k, const float * score, const int32_t * ring_owner, const int32_t * slot_of, const int32_t * tag,
+        const int32_t * extra, uint32_t * bits, const int n_words,
+        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
+        const int64_t ring_base, const int64_t n_ring_cells, const int64_t cache_base, const int64_t spill_base, const int64_t n_kv,
+        const int64_t n_extra, const int64_t se0, const int64_t se1,
+        const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1) {
+    const int r = blockIdx.x;
+    uint32_t * tile = bits + (int64_t) (r/8)*n_words;
+    for (int i = threadIdx.x; i < n_top; i += blockDim.x) {
+        const int32_t p = top_k[r*sk1 + i*sk0];
+        if (p < 0 || p >= n_pick || (score && !(score[p*ss0 + r*ss1] > -INFINITY))) {
+            continue;
+        }
+        const int64_t c0 = tkv_pick_cell(p, ring_owner, slot_of, tag, n_ring, n_sets, set_shift, ring_base, cache_base, spill_base, n_kv);
+        if (c0 >= 0) {
+            atomicOr(&tile[c0 >> 5], 0xfu << (c0 & 31)); // a group is 4 aligned cells, in one word
+        }
+    }
+    for (int64_t i = threadIdx.x; i < n_extra; i += blockDim.x) {
+        const int32_t c = extra[i*se0 + r*se1];
+        if (c >= 0 && c < n_ring_cells) {
+            const int64_t cc = ring_base + c;
+            atomicOr(&tile[cc >> 5], 1u << (cc & 31));
+        }
+    }
+}
+
+// G5, in place of fill + mark: one block per query writes its mask only in the 4-cell groups its tile lists, 0 at its
+// own cells and -inf at the others, one 8-byte store per group. The attention reads the mask only at the listed cells,
+// so the rest of the row is never written (the dense fill wrote all of it). Block 0 closes the step as mark does
+static __global__ void tkv_tile_mask_kernel(
+        const int32_t * top_k, const float * score, const int32_t * ring_owner, const int32_t * slot_of, int32_t * cnt,
+        const int32_t * tag, const int32_t * extra, const uint32_t * bits, const int n_words,
+        int32_t * status, half * dst, const int n_rows,
+        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
+        const int64_t ring_base, const int64_t n_ring_cells, const int64_t cache_base, const int64_t spill_base,
+        const int64_t n_kv, const int il, const int64_t n_extra, const int64_t se0, const int64_t se1,
+        const int64_t sd1, const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1, const bool stats) {
+    extern __shared__ uint32_t tkv_own[];
+    const int r = blockIdx.x;
+    if (r == 0 && threadIdx.x == 0) {
+        status[TKV_ST_SPILL  + il] = max(status[TKV_ST_SPILL + il], cnt[0]);
+        status[TKV_ST_UNION  + il] = max(status[TKV_ST_UNION + il], cnt[3]);
+        cnt[3] = 0;
+        status[TKV_ST_ROWS]        = max(status[TKV_ST_ROWS], (int32_t) n_rows);
+        if (stats) {
+            *(unsigned long long *) (status + TKV_ST_PULLS) += (unsigned long long) cnt[2];
+            *(unsigned long long *) (status + TKV_ST_OPS)   += 1ull;
+            *(unsigned long long *) (status + TKV_ST_REPULL) += (unsigned long long) cnt[7];
+        }
+        cnt[7] = 0;
+        cnt[0] = 0;
+        cnt[2] = 0;
+        cnt[5] = 0;
+        cnt[6] = 0;
+        cnt[1] = cnt[1] + 1; // the next step's epoch, no block of this kernel reads it
+    }
+    for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
+        tkv_own[w] = 0;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n_top; i += blockDim.x) {
+        const int32_t p = top_k[r*sk1 + i*sk0];
+        if (p < 0 || p >= n_pick || (score && !(score[p*ss0 + r*ss1] > -INFINITY))) {
+            continue;
+        }
+        const int64_t c0 = tkv_pick_cell(p, ring_owner, slot_of, tag, n_ring, n_sets, set_shift, ring_base, cache_base, spill_base, n_kv);
+        if (c0 < 0) {
+            if (slot_of[p] >= 0 || ring_owner[p % n_ring] == p) {
+                status[TKV_ST_OVERFLOW] = 1; // placed, but past the window (tkv_pick_cell)
+            }
+            continue;
+        }
+        atomicOr(&tkv_own[c0 >> 5], 0xfu << (c0 & 31));
+    }
+    for (int64_t i = threadIdx.x; i < n_extra; i += blockDim.x) {
+        const int32_t c = extra[i*se0 + r*se1];
+        if (c >= 0 && c < n_ring_cells) {
+            const int64_t cc = ring_base + c;
+            atomicOr(&tkv_own[cc >> 5], 1u << (cc & 31));
+        }
+    }
+    __syncthreads();
+
+    const uint32_t * tile = bits + (int64_t) (r/8)*n_words;
+    half * dst_row = dst + r*sd1;
+    const half zero = ggml_cuda_cast<half>(0.0f);
+    const half ninf = ggml_cuda_cast<half>(-INFINITY);
+    for (int w = threadIdx.x; w < n_words; w += blockDim.x) {
+        const uint32_t t = tile[w];
+        if (t == 0) {
+            continue;
+        }
+        const uint32_t own = tkv_own[w];
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            if ((t >> (4*g)) & 0xfu) {
+                half v[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    v[k] = (own >> (4*g + k)) & 1u ? zero : ninf;
+                }
+                *(uint2 *) (dst_row + w*32 + 4*g) = *(const uint2 *) v;
+            }
+        }
+    }
+}
+
+// in place of fill + mark + the attention's mask compaction (a step #520's sparse plan hands to its attention node):
+// one block per query lists the cells of its picks and its ring cells, ascending and once each, the same list the
+// dense mask compaction gives, and writes 0 at those cells of the mask; block 0 closes the step as the mark kernel does
+#define TKV_LIST_THREADS 512
+static __global__ void tkv_list_kernel(
+        const int32_t * top_k, const float * score, const int32_t * ring_owner, const int32_t * slot_of, int32_t * cnt,
+        const int32_t * tag, const int32_t * extra,
+        int32_t * status, half * dst, int32_t * indices, int32_t * counts, const int n_kv_max, const int n_rows,
+        const int n_top, const int64_t n_pick, const int n_ring, const int n_sets, const int set_shift,
+        const int64_t ring_base, const int64_t n_ring_cells, const int64_t cache_base, const int64_t spill_base,
+        const int64_t n_kv, const int il, const int64_t n_extra, const int64_t se0, const int64_t se1,
+        const int64_t sd1, const int64_t sk0, const int64_t sk1, const int64_t ss0, const int64_t ss1, const bool stats) {
+    extern __shared__ uint32_t tkv_bits[];
+    __shared__ int thread_offsets[TKV_LIST_THREADS/WARP_SIZE]; // warp totals, then warp starts
+    __shared__ int row_count;
+
+    const int r   = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nw  = (int) ((n_kv + 31)/32);
+    half * dst_row = dst + r*sd1;
+    if (r == 0 && tid == 0) {
+        status[TKV_ST_SPILL  + il] = max(status[TKV_ST_SPILL + il], cnt[0]);
+        status[TKV_ST_UNION  + il] = max(status[TKV_ST_UNION + il], cnt[3]);
+        cnt[3] = 0;
+        status[TKV_ST_ROWS]        = max(status[TKV_ST_ROWS], (int32_t) n_rows);
+        if (stats) {
+            *(unsigned long long *) (status + TKV_ST_PULLS) += (unsigned long long) cnt[2];
+            *(unsigned long long *) (status + TKV_ST_OPS)   += 1ull;
+            *(unsigned long long *) (status + TKV_ST_REPULL) += (unsigned long long) cnt[7];
+        }
+        cnt[7] = 0;
+        cnt[0] = 0;
+        cnt[2] = 0;
+        cnt[5] = 0;
+        cnt[6] = 0;
+        cnt[1] = cnt[1] + 1;
+    }
+    for (int w = tid; w < nw; w += blockDim.x) {
+        tkv_bits[w] = 0;
+    }
+    __syncthreads();
+
+    const half zero = ggml_cuda_cast<half>(0.0f);
+    for (int i = tid; i < n_top; i += blockDim.x) {
+        const int32_t p = top_k[r*sk1 + i*sk0];
+        if (p < 0 || p >= n_pick || (score && !(score[p*ss0 + r*ss1] > -INFINITY))) {
+            continue;
+        }
+        int64_t c0 = -1;
+        const int rs = p % n_ring;
+        if (ring_owner[rs] == p) {
+            c0 = ring_base + (int64_t) rs*TKV_KPOOL;
+        } else {
+            if (n_sets > 0) {
+                const int base = ((p >> set_shift) % n_sets)*TKV_WAYS;
+#pragma unroll
+                for (int w = 0; w < TKV_WAYS; ++w) {
+                    if (tag[base + w] == p) {
+                        c0 = cache_base + (int64_t) (base + w)*TKV_KPOOL;
+                    }
+                }
+            }
+            if (c0 < 0) {
+                const int32_t slot = slot_of[p];
+                if (slot < 0) {
+                    continue;
+                }
+                c0 = spill_base + (int64_t) slot*TKV_KPOOL;
+            }
+        }
+        if (c0 + TKV_KPOOL > n_kv) {
+            status[TKV_ST_OVERFLOW] = 1;
+            continue;
+        }
+        // a group is 4 aligned cells: one word holds all of them
+        atomicOr(&tkv_bits[c0 >> 5], 0xfu << (c0 & 31));
+#pragma unroll
+        for (int k = 0; k < TKV_KPOOL; ++k) {
+            dst_row[c0 + k] = zero;
+        }
+    }
+    for (int64_t i = tid; i < n_extra; i += blockDim.x) {
+        const int32_t c = extra[i*se0 + r*se1];
+        if (c >= 0 && c < n_ring_cells) {
+            const int64_t cc = ring_base + c;
+            atomicOr(&tkv_bits[cc >> 5], 1u << (cc & 31));
+            dst_row[cc] = zero;
+        }
+    }
+    __syncthreads();
+
+    // each thread lists a contiguous run of words, a prefix over the threads keeps the cells ascending
+    const int wpt = (nw + blockDim.x - 1)/blockDim.x;
+    const int w0  = min(tid*wpt, nw);
+    const int w1  = min(w0 + wpt, nw);
+    int n = 0;
+    for (int w = w0; w < w1; ++w) {
+        n += __popc(tkv_bits[w]);
+    }
+    // exclusive prefix over the threads: inside each warp, then over the warp totals
+    const int lane = tid % WARP_SIZE;
+    const int wid  = tid / WARP_SIZE;
+    int incl = n;
+#pragma unroll
+    for (int off = 1; off < WARP_SIZE; off <<= 1) {
+        const int v = __shfl_up_sync(0xffffffff, incl, off);
+        if (lane >= off) {
+            incl += v;
+        }
+    }
+    if (lane == WARP_SIZE - 1) {
+        thread_offsets[wid] = incl;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        const int nwarps = blockDim.x / WARP_SIZE;
+        int t = lane < nwarps ? thread_offsets[lane] : 0;
+        int tin = t;
+#pragma unroll
+        for (int off = 1; off < WARP_SIZE; off <<= 1) {
+            const int v = __shfl_up_sync(0xffffffff, tin, off);
+            if (lane >= off) {
+                tin += v;
+            }
+        }
+        if (lane < nwarps) {
+            thread_offsets[lane] = tin - t; // exclusive start of the warp
+        }
+        if (lane == WARP_SIZE - 1) {
+            row_count = min(tin, n_kv_max);
+            counts[r] = row_count;
+        }
+    }
+    __syncthreads();
+    const int start = thread_offsets[wid] + incl - n;
+
+    int32_t * list = indices + (int64_t) r*n_kv_max;
+    int pos = start;
+    for (int w = w0; w < w1 && pos < n_kv_max; ++w) {
+        uint32_t b = tkv_bits[w];
+        while (b && pos < n_kv_max) {
+            const int bit = __ffs(b) - 1;
+            list[pos++] = w*32 + bit;
+            b &= b - 1;
+        }
+    }
+    __syncthreads();
+    for (int i = row_count + tid; i < n_kv_max; i += blockDim.x) {
+        list[i] = -1;
+    }
+}
+
+struct tkv_lists_out {
+    int32_t * indices;
+    int32_t * counts;
+    int       n_queries;
+    int       n_kv_max;
+};
+
+struct tkv_bits_out {
+    uint32_t * bits;
+    int        n_queries;
+    int        n_words;
+};
+
+static bool tkv_mask_hook(cudaStream_t stream, ggml_tensor * dst, const tkv_lists_out * lists, const tkv_bits_out * tiles = nullptr);
+
 static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    return tkv_mask_hook(ctx.stream(), dst, nullptr);
+}
+
+bool ggml_cuda_tkv_is_tiered(const ggml_tensor * dst) {
+    const int il = ggml_get_op_params_i32(dst, 0) - 1;
+    const int id = ggml_get_op_params_i32(dst, 1);
+    return il >= 0 && id > 0 && id <= (int) g_tkvs.size() && g_tkvs[id - 1] != nullptr;
+}
+
+bool ggml_cuda_tkv_lists(ggml_tensor * dst, int32_t * indices, int32_t * counts, int n_queries, int n_kv_max, cudaStream_t stream) {
+    const tkv_lists_out out = { indices, counts, n_queries, n_kv_max };
+    return tkv_mask_hook(stream, dst, &out);
+}
+
+bool ggml_cuda_tkv_bits(ggml_tensor * dst, uint32_t * bits, int n_queries, int n_words, cudaStream_t stream) {
+    // the query's own cells are a bitmap in shared memory: a window past about 384K cells builds the dense mask instead,
+    // and the attention scans it
+    if ((size_t) n_words*sizeof(uint32_t) > 48*1024 - 1024) {
+        tkv_mask_hook(stream, dst, nullptr, nullptr);
+        return false;
+    }
+    const tkv_bits_out out = { bits, n_queries, n_words };
+    return tkv_mask_hook(stream, dst, nullptr, &out);
+}
+
+static bool tkv_mask_hook(cudaStream_t stream, ggml_tensor * dst, const tkv_lists_out * lists, const tkv_bits_out * tiles) {
     const int il = ggml_get_op_params_i32(dst, 0) - 1;
     const int id = ggml_get_op_params_i32(dst, 1);
     if (il < 0 || id <= 0 || id > (int) g_tkvs.size() || g_tkvs[id - 1] == nullptr) {
@@ -957,22 +1350,15 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(il < s->n_layers);
     GGML_ASSERT(dst->type == GGML_TYPE_F16);
 
-    cudaStream_t stream = ctx.stream();
-
     const ggml_tensor * top_k = dst->src[1];
     const ggml_tensor * score = dst->src[2];
     const ggml_tensor * extra = dst->src[4];
 
     const int64_t n_kv = dst->ne[0];
-    // every ubatch addresses a prefix of the region of its layer
-    const bool local = true;
-    const bool dec   = n_kv == s->n_dec;
-    // a larger ubatch addresses a prefix of the cache sized to the context: while every group outside the ring has
-    // a way of its own (n_sets >= groups/4), nothing spills
-    const int64_t n_pc = dec ? s->n_cache : std::min<int64_t>(s->n_pcache, n_kv - s->cache_base - TKV_SPILL_MIN);
-    // the decode spill area holds TKV_R_MAX rows of TKV_TOP_MAX picks
-    GGML_ASSERT(!dec || (dst->src[1]->ne[0] <= TKV_TOP_MAX && ggml_nrows(dst) <= TKV_R_MAX));
-    GGML_ASSERT(dec || (n_pc >= s->n_cache && n_pc % (TKV_KPOOL*TKV_WAYS) == 0 && n_kv <= s->n_region));
+    // a ubatch addresses a prefix of the cache sized to the context: while every group outside the ring has a way of
+    // its own (n_sets >= groups/4), nothing spills
+    const int64_t n_pc = std::min<int64_t>(s->n_pcache, n_kv - s->cache_base - TKV_SPILL_MIN);
+    GGML_ASSERT(n_pc >= s->n_cache && n_pc % (TKV_KPOOL*TKV_WAYS) == 0 && n_kv <= s->n_region);
     GGML_ASSERT(ggml_is_contiguous(top_k));
     GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1);
 
@@ -992,16 +1378,17 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t n_top  = top_k->ne[0];
 
     const int64_t region = (int64_t) il*s->n_region; // first cell of the layer's region
-    char * k_dst = s->k_dev + (local ? region*s->row_k : 0);
-    char * v_dst = s->v_dev + (local ? region*s->row_v : 0);
-    const int64_t ring_base    = local ? 0 : region;
+    // every ubatch addresses a prefix of the region of its layer
+    char * k_dst = s->k_dev + region*s->row_k;
+    char * v_dst = s->v_dev + region*s->row_v;
+    const int64_t ring_base    = 0;
     const int64_t cache_base   = s->cache_base;
-    const int64_t spill_base   = dec ? s->n_ring_cells : cache_base + n_pc;
-    const int64_t spill_groups = dec ? TKV_R_MAX*TKV_TOP_MAX : (n_kv - spill_base)/TKV_KPOOL;
+    const int64_t spill_base   = cache_base + n_pc;
+    const int64_t spill_groups = (n_kv - spill_base)/TKV_KPOOL;
     const int     n_sets       = (int) (n_pc/TKV_KPOOL/TKV_WAYS);
-    // while the context fits in the cache, a larger ubatch puts four neighbouring groups in a set: the set of a group
+    // while the context fits in the cache, a larger ubatch puts TKV_WAYS neighbouring groups in a set: the set of a group
     // stays the same as the cache prefix grows, and no two groups compete for a way. A full cache spreads them
-    const int     set_shift    = !dec && n_pc < s->n_pcache ? 2 : 0;
+    const int     set_shift    = n_pc < s->n_pcache ? TKV_WAYS_LOG2 : 0;
     int32_t *  tag = s->dtag_dev + il*(s->n_pcache/TKV_KPOOL);
     uint32_t * use = s->duse_dev + il*(s->n_pcache/TKV_KPOOL);
 
@@ -1009,7 +1396,7 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t ss0 = score ? score->nb[0]/sf : 0, ss1 = score ? score->nb[1]/sf : 0;
     const float * score_d = score ? (const float *) score->data : nullptr;
 
-    tkv_fill_kernel<<<n_rows, CUDA_TOP_K_MASK_BLOCK_SIZE, 0, stream>>>(
+    if (!lists && !tiles) tkv_fill_kernel<<<n_rows, CUDA_TOP_K_MASK_BLOCK_SIZE, 0, stream>>>(
             (half *) dst->data, extra ? (const int32_t *) extra->data : nullptr, s->cnt_dev,
             (const int32_t *) top_k->data, score_d, s->ring_owner_dev, tag, use,
             n_kv, dst->nb[1]/sh, extra ? extra->ne[0] : 0, extra ? extra->nb[0]/si : 0, extra ? extra->nb[1]/si : 0,
@@ -1020,8 +1407,10 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t n_all = n_rows*n_top;
     tkv_claim_kernel<<<(n_all + 255)/256, 256, 0, stream>>>(
             (const int32_t *) top_k->data, score_d, s->ring_owner_dev, s->mark_dev, s->cnt_dev,
-            tag, s->miss_dev, s->ovf_dev,
-            (int) n_top, n_all, s->n_groups, s->n_ring, n_sets, set_shift, sk0, sk1, ss0, ss1);
+            tag, use, s->miss_dev, s->ovf_dev,
+            (int) n_top, n_all, s->n_groups, s->n_ring, n_sets, set_shift, sk0, sk1, ss0, ss1,
+            tkv_stats_on() && s->last_il == il);
+    s->last_il = il;
     CUDA_CHECK(cudaGetLastError());
     if (n_sets > 0) {
         tkv_place_kernel<<<(n_sets + 7)/8, 8*WARP_SIZE, 0, stream>>>(
@@ -1035,17 +1424,59 @@ static bool tkv_mask_hook(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     CUDA_CHECK(cudaGetLastError());
 
     const int64_t n_pull_blocks = std::min<int64_t>(4096, std::max<int64_t>(256, n_all/2));
-    tkv_pull_kernel<<<n_pull_blocks, 128, 0, stream>>>(
-            s->cnt_dev, s->work_dev, cold_l, (uint32_t *) k_dst, (uint32_t *) v_dst,
-            (int64_t) (s->group_bytes/4), words_k, words_v, (int) (s->row_k/4), (int) (s->row_v/4));
+    const bool v4 = s->row_k % 16 == 0 && s->row_v % 16 == 0 && (uintptr_t) cold_l % 16 == 0 &&
+        (uintptr_t) k_dst % 16 == 0 && (uintptr_t) v_dst % 16 == 0 && s->group_bytes/16 <= (size_t) 128*TKV_PULL_V4;
+    if (v4) {
+        tkv_pull_kernel_v4<<<n_pull_blocks, 128, 0, stream>>>(
+                s->cnt_dev, s->work_dev, (const int4 *) cold_l, (int4 *) k_dst, (int4 *) v_dst,
+                (int64_t) (s->group_bytes/16), (int) (TKV_KPOOL*s->row_k/16), (int) (s->row_k/16), (int) (s->row_v/16));
+    } else {
+        tkv_pull_kernel<<<n_pull_blocks, 128, 0, stream>>>(
+                s->cnt_dev, s->work_dev, cold_l, (uint32_t *) k_dst, (uint32_t *) v_dst,
+                (int64_t) (s->group_bytes/4), words_k, words_v, (int) (s->row_k/4), (int) (s->row_v/4));
+    }
     CUDA_CHECK(cudaGetLastError());
 
+    if (lists) {
+        GGML_ASSERT(lists->n_queries <= n_rows);
+        const size_t smem = (size_t) ((n_kv + 31)/32)*sizeof(uint32_t);
+        tkv_list_kernel<<<lists->n_queries, TKV_LIST_THREADS, smem, stream>>>(
+                (const int32_t *) top_k->data, score_d, s->ring_owner_dev, s->slot_dev, s->cnt_dev,
+                tag, extra ? (const int32_t *) extra->data : nullptr,
+                s->status, (half *) dst->data, lists->indices, lists->counts, lists->n_kv_max, (int) n_rows,
+                (int) n_top, s->n_groups, s->n_ring, n_sets, set_shift, ring_base, s->n_ring_cells, cache_base, spill_base,
+                n_kv, il, extra ? extra->ne[0] : 0, extra ? extra->nb[0]/si : 0, extra ? extra->nb[1]/si : 0,
+                dst->nb[1]/sh, sk0, sk1, ss0, ss1, tkv_stats_on());
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+    const int32_t * extra_d = extra ? (const int32_t *) extra->data : nullptr;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    const int64_t se0 = extra ? extra->nb[0]/si : 0, se1 = extra ? extra->nb[1]/si : 0;
+    if (tiles) {
+        GGML_ASSERT(tiles->n_queries <= n_rows && tiles->n_words == (int) ((n_kv + 31)/32));
+        const int n_tiles = (tiles->n_queries + 7)/8;
+        CUDA_CHECK(cudaMemsetAsync(tiles->bits, 0, (size_t) n_tiles*tiles->n_words*sizeof(uint32_t), stream));
+        tkv_tile_bits_kernel<<<tiles->n_queries, 256, 0, stream>>>(
+                (const int32_t *) top_k->data, score_d, s->ring_owner_dev, s->slot_dev, tag, extra_d, tiles->bits, tiles->n_words,
+                (int) n_top, s->n_groups, s->n_ring, n_sets, set_shift, ring_base, s->n_ring_cells, cache_base, spill_base, n_kv,
+                n_extra, se0, se1, sk0, sk1, ss0, ss1);
+        CUDA_CHECK(cudaGetLastError());
+        GGML_ASSERT(dst->nb[1] % 8 == 0 && (uintptr_t) dst->data % 8 == 0);
+        tkv_tile_mask_kernel<<<tiles->n_queries, 256, tiles->n_words*sizeof(uint32_t), stream>>>(
+                (const int32_t *) top_k->data, score_d, s->ring_owner_dev, s->slot_dev, s->cnt_dev,
+                tag, extra_d, tiles->bits, tiles->n_words, s->status, (half *) dst->data, (int) n_rows,
+                (int) n_top, s->n_groups, s->n_ring, n_sets, set_shift, ring_base, s->n_ring_cells, cache_base, spill_base,
+                n_kv, il, n_extra, se0, se1, dst->nb[1]/sh, sk0, sk1, ss0, ss1, tkv_stats_on());
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
     tkv_mark_kernel<<<n_rows, 256, 0, stream>>>(
             (const int32_t *) top_k->data, score_d, s->ring_owner_dev, s->slot_dev, s->cnt_dev,
             tag,
             s->status, (half *) dst->data,
             (int) n_top, s->n_groups, s->n_ring, n_sets, set_shift, ring_base, cache_base, spill_base, n_kv, il,
-            dst->nb[1]/sh, sk0, sk1, ss0, ss1);
+            dst->nb[1]/sh, sk0, sk1, ss0, ss1, tkv_stats_on());
     CUDA_CHECK(cudaGetLastError());
 
     return true;
@@ -1136,11 +1567,95 @@ static bool tkv_write_rows(void * h, int il, int64_t c0, int64_t n, const void *
     return true;
 }
 
+// G7: a long prompt leaves its store pinned, and with experts on the CPU idle pinned memory is what their pages are
+// evicted for (Alt 1C: 15-20% of -cmoe decode). Once the cells are gone, unpin and free the chunks past the first
+// 16,384 groups (64K cells) when that releases more than 1 GiB; a later long prompt pins them again (about 0.65 s
+// at 560K)
+static void tkv_unpin_idle(tkv_state * s) {
+    if (!s->lazy) {
+        return;
+    }
+    const size_t keep_min = tkv_round_up(std::min<size_t>((size_t) s->n_groups, 16384)*s->group_bytes, s->chunk);
+    if (s->commit <= keep_min || (s->commit - keep_min)*s->n_layers < ((size_t) 1 << 30)) {
+        return;
+    }
+    // nothing may read the registrations while they go
+    CUDA_CHECK(cudaDeviceSynchronize());
+    size_t keep = 0;
+    size_t n    = 0;
+    while (n < s->pinned.size() && s->pinned_from[n] < keep_min) {
+        n++;
+    }
+    keep = n < s->pinned.size() ? s->pinned_from[n] : s->commit;
+    for (size_t i = n; i < s->pinned.size(); ++i) {
+        cudaHostUnregister(s->pinned[i]);
+    }
+    for (int il = 0; il < s->n_layers; ++il) {
+        madvise(s->cold + (size_t) il*s->cold_stride + keep, s->commit - keep, MADV_DONTNEED);
+    }
+    GGML_LOG_INFO("%s: tiered KV: unpinned %.1f MiB of host memory\n", __func__, (double) s->n_layers*(s->commit - keep)/1048576.0);
+    s->pinned.resize(n);
+    s->pinned_from.resize(n);
+    s->commit = keep;
+}
+
 static void tkv_forget(void * h) {
     auto * s = (tkv_state *) h;
+    if (tkv_stats_on()) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto * pulls = (unsigned long long *) (s->status + TKV_ST_PULLS);
+        auto * ops   = (unsigned long long *) (s->status + TKV_ST_OPS);
+        auto * rep   = (unsigned long long *) (s->status + TKV_ST_REPULL);
+        GGML_LOG_INFO("TKV stats: %llu mask ops, %llu groups pulled from the store (%.2f GB), %llu of them spilled by the "
+                "layer's chunk before (%.2f GB)\n", *ops, *pulls, (double) *pulls*s->group_bytes/1e9, *rep,
+                (double) *rep*s->group_bytes/1e9);
+        *pulls = 0;
+        *ops   = 0;
+        *rep   = 0;
+    }
+    // the cells are gone: no group of the store holds anything a later write must load, and no ring group needs its
+    // flush (a seat of a restored state sets cold_valid again)
+    std::fill(s->cold_valid.begin(), s->cold_valid.end(), 0);
+    std::fill(s->ring_dirty.begin(), s->ring_dirty.end(), 0);
     s->flush_tags = true;
     s->dirty      = true; // pre_graph drops them before the next graph
     s->drop_peak  = true;
+    s->g_hi       = -1;
+    tkv_unpin_idle(s);
+}
+
+static void tkv_drop_from(void * h, int64_t c0) {
+    auto * s = (tkv_state *) h;
+    if (c0 < 0 || c0 >= s->n_cells) {
+        return;
+    }
+    const int64_t g_cut = c0/TKV_KPOOL;                        // a group with kept cells below c0 stays valid
+    const int64_t g0    = c0 % TKV_KPOOL == 0 ? g_cut : g_cut + 1;
+    const int64_t g_end = std::min<int64_t>(s->n_groups, s->g_hi + 1);
+    for (int64_t g = g0; g < g_end; ++g) {
+        s->cold_valid[g] = 0;
+    }
+    for (int32_t rs = 0; rs < s->n_ring; ++rs) {
+        if (s->ring_owner[rs] >= g0) {
+            s->ring_dirty[rs] = 0;
+        }
+    }
+    // the cached copies of the cut groups (and of the boundary group, whose cells past c0 change) go before the next
+    // graph: the ring ops of their rewrites no longer load, so they no longer drop them one by one. A group the ring
+    // owns has no cached copy (claim skips ring hits, a group that came back to the ring was untagged then), so a cut
+    // inside the ring, a rejected draft, untags nothing
+    int64_t g_first = g_end;
+    for (int64_t g = g_cut; g < g_end; ++g) {
+        if (s->ring_owner[g % s->n_ring] != g) {
+            g_first = g;
+            break;
+        }
+    }
+    if (g_first < g_end) {
+        s->stale_lo = std::min<int32_t>(s->stale_lo, (int32_t) g_first);
+        s->stale_hi = std::max<int32_t>(s->stale_hi, (int32_t) (g_end - 1));
+        s->dirty    = true;
+    }
 }
 
 static void tkv_seat(void * h, int64_t c0, int64_t c1) {
@@ -1173,6 +1688,7 @@ static const ggml_tkv_api g_tkv_api = {
     /* .write_rows  = */ tkv_write_rows,
     /* .seat        = */ tkv_seat,
     /* .forget      = */ tkv_forget,
+    /* .drop_from   = */ tkv_drop_from,
 };
 
 const void * ggml_cuda_tkv_get_api() {
@@ -1180,10 +1696,11 @@ const void * ggml_cuda_tkv_get_api() {
 }
 
 void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (tkv_mask_hook(ctx, dst)) {
+    // a planned node runs at its attention node, tiered or not (qsa-topk-sparse.cu)
+    if (ggml_cuda_qsa_topk_sparse_skip(dst)) {
         return;
     }
-    if (ggml_cuda_qsa_topk_sparse_skip(dst)) {
+    if (tkv_mask_hook(ctx, dst)) {
         return;
     }
     ggml_cuda_top_k_mask_run(ctx, dst);

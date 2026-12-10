@@ -1511,15 +1511,31 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
     if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
         margins += mparams.main_gpu;
     }
-    // a tiered KV cache (LLAMA_TKV_HOT) is sized for prefill ubatches of 2048 (its default ring), so a larger one only costs compute
-    // buffer; whether the cache tiers is decided after the fit, so the variable alone sets the cap
+    // a tiered KV cache (LLAMA_TKV_HOT) attends in chunks of at most 2048 rows, so with every weight on the GPU a larger ubatch only costs compute
+    // buffer; whether the cache tiers is decided after the fit, so the variable sets the cap. Several sequences never tier
+    // (the gate needs one), so they keep the full raise
     const char * env_tkv = getenv("LLAMA_TKV_HOT");
-    const bool    tkv_set      = env_tkv != nullptr && (strcmp(env_tkv, "auto") == 0 || atoll(env_tkv) != 0);
-    const int32_t n_ubatch_max = std::min(params.n_batch, tkv_set ? 2048 : 4096);
+    const bool    tkv_set      = env_tkv != nullptr && (strcmp(env_tkv, "auto") == 0 || strcmp(env_tkv, "on") == 0 || atoll(env_tkv) != 0) &&
+                                 params.n_parallel <= 1;
+    // with experts in host RAM (-cmoe, --n-cpu-moe, a MoE cache) a ubatch streams them once, so 4096 still pays: the ring
+    // follows the ubatch and attention chunks stay at 2048 rows (+66-74% -cmoe prefill at 20K-100K, decode unchanged);
+    // with every weight on the GPU 4096 was 12% slower at 20K, equal at 159.6K
+    bool host_experts = params.moe_cache_auto || params.moe_cache_size > 0;
+    for (const auto & tbo : params.tensor_buft_overrides) {
+        // an expert tensor placed in host memory (-cmoe, --n-cpu-moe, or -ot exps=CPU); other overrides do not count
+        host_experts = host_experts || (tbo.pattern != nullptr && strstr(tbo.pattern, "exps") != nullptr &&
+                                        tbo.buft != nullptr && ggml_backend_buft_is_host(tbo.buft));
+    }
+    // the default logical batch (2048) would cap it, so a tiered cache with host experts may raise it with the ubatch
+    const bool    raise_batch  = tkv_set && host_experts && params.n_batch == common_params().n_batch;
+    const int32_t n_ubatch_max = raise_batch ? 4096 : std::min(params.n_batch, tkv_set && !host_experts ? 2048 : 4096);
     // a MoE cache sized by --moe-cache-mib auto fills the device; a larger ubatch may take an eighth of it back: with
     // Qwen4-35B-A3B and an 11.6 GB cache, 1024 instead of 512 runs prefill 30-40% faster at the same decode speed, 2048
     // runs it 2x faster but decodes 20% slower
     const size_t moe_cache_share = params.moe_cache_auto ? cparams.moe_cache_size/8 : 0;
+    if (raise_batch) {
+        cparams.n_batch = n_ubatch_max; // the context clamps the measured ubatch to the batch
+    }
     common_fit_n_ubatch(params.model.get_paths(), &mparams, &cparams,
         margins,
         std::max(n_ubatch_max, params.n_ubatch),
@@ -1527,11 +1543,66 @@ static void common_fit_apply_ubatch(common_params & params, const llama_model_pa
         params.speculative.draft.n_ubatch <= 0, // otherwise the draft keeps its own --spec-draft-n-ubatch
         host_free,
         moe_cache_share,
-        log_level);
+        log_level,
+        // the ring of a tiered cache holds a ubatch: 2048 more cells are 22 MB for Qwen4-35B-A3B, and decode lists the
+        // ring cells it picks instead of scanning them
+        tkv_set && host_experts ? 64*1024*1024 : 0);
     if ((int32_t) cparams.n_ubatch != params.n_ubatch) {
         params.n_ubatch       = cparams.n_ubatch; // the draft context follows params.n_ubatch
         params.n_ubatch_grown = true;
+        if ((int32_t) cparams.n_ubatch > params.n_batch) {
+            params.n_batch = cparams.n_ubatch;
+        }
         COM_INF("MoE model, n_ubatch = %d fits in free memory (set -ub or -fitu off to override)\n", params.n_ubatch);
+    }
+    cparams.n_batch = std::max<uint32_t>(params.n_batch, cparams.n_ubatch);
+    params.n_batch  = cparams.n_batch;
+}
+
+// a tiered KV cache (--kv-tier) keeps a cache prefix of LLAMA_TKV_PCACHE cells per layer on the GPU and pulls the picked
+// groups outside it from host memory every step, so a larger prefix in memory the fit left over pulls fewer: round 9
+// measured +3.2% prefill at 560K for 32K more cells (+0.9 GB) and +4.6% for 56K (+1.7 GB). Grow it into what is left,
+// after the ubatch, unless the variable is set or experts are in host memory (CPU layers from -ngl still grow it)
+static void common_fit_apply_tkv_pcache(common_params & params, const llama_model_params & mparams, const llama_context_params & cparams,
+        const common_fit_extra_model * extra, ggml_log_level log_level) {
+    const char * env_tkv = getenv("LLAMA_TKV_HOT");
+    const bool   tkv_set = env_tkv != nullptr && (strcmp(env_tkv, "auto") == 0 || strcmp(env_tkv, "on") == 0 || atoll(env_tkv) != 0) &&
+                           params.n_parallel <= 1;
+    // with experts in host memory (-cmoe, --n-cpu-moe, a MoE cache) prefill streams the experts and the pulls weigh
+    // less, and the free memory is what the user kept for the experts' side (a MoE cache sized to it already took it)
+    bool host_experts = params.moe_cache_auto || params.moe_cache_size > 0;
+    for (const auto & tbo : params.tensor_buft_overrides) {
+        host_experts = host_experts || (tbo.pattern != nullptr && strstr(tbo.pattern, "exps") != nullptr &&
+                                        tbo.buft != nullptr && ggml_backend_buft_is_host(tbo.buft));
+    }
+    if (!tkv_set || getenv("LLAMA_TKV_PCACHE") != nullptr || host_experts || cparams.n_ctx == 0) {
+        return;
+    }
+    const size_t * margins = params.fit_params_target.data();
+    if (mparams.split_mode == LLAMA_SPLIT_MODE_NONE && mparams.main_gpu > 0 && size_t(mparams.main_gpu) < params.fit_params_target.size()) {
+        margins += mparams.main_gpu;
+    }
+    constexpr uint32_t pcache_def = 114688; // the default of llama-kv-cache.cpp
+    constexpr uint32_t step       = 16384;  // the default LLAMA_TKV_CACHE, to which the prefix is padded
+    // above -c 262144 (there a larger prefix measured no gain at 20K and 159.6K: the pulls it saves matter only far
+    // past it; round 13: -c 393216 with a 350K prompt, 196,608 cells 8,934 / 8,726 tok/s against 8,072 / 8,192), at
+    // most half the context (round 11: -c 524288 with a 450K prompt, 131,072 cells 7,902 / 7,841 tok/s against 212,992
+    // 8,438 / 8,272), and 256K cells: the decode list path keeps a bitmap of the window in 48 KiB of shared memory
+    // (about 384K cells)
+    const uint32_t pcache_max = cparams.n_ctx > 262144 ? std::min<uint32_t>(262144, cparams.n_ctx/2/step*step) : 0;
+    if (pcache_max <= pcache_def) {
+        return;
+    }
+    const bool scratch_unset = getenv("LLAMA_TKV_SCRATCH") == nullptr;
+    const uint32_t pcache = common_fit_tkv_pcache(params.model.get_paths(), &mparams, &cparams, margins, extra,
+        pcache_def, step, pcache_max, log_level);
+    if (pcache > pcache_def) {
+        params.tkv_pcache_grown  = true;
+        params.tkv_scratch_grown = scratch_unset && getenv("LLAMA_TKV_SCRATCH") != nullptr;
+        const char * scratch = getenv("LLAMA_TKV_SCRATCH");
+        const uint32_t scratch_def = cparams.n_ctx >= 524288 ? 24576 : 16384; // the default of llama-kv-cache.cpp
+        COM_INF("tiered KV cache: cache prefix of %u cells and spill area of %s cells per layer fit in free memory (default %u and %u; set LLAMA_TKV_PCACHE to override)\n",
+            pcache, scratch ? scratch : std::to_string(scratch_def).c_str(), pcache_def, scratch_def);
     }
 }
 
@@ -1549,6 +1620,26 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.n_ubatch        = common_params().n_ubatch;
         params.n_ubatch_grown  = false;
         cparams.n_ubatch       = params.n_ubatch;
+    }
+    // the same for the cache prefix of a tiered KV cache the fit grew: the variables it set are not the user's
+    auto unset_env = [](const char * name) {
+#ifdef _WIN32
+        _putenv_s(name, "");
+#else
+        unsetenv(name);
+#endif
+    };
+    if (params.tkv_pcache_grown) {
+        unset_env("LLAMA_TKV_PCACHE");
+        params.tkv_pcache_grown = false;
+    }
+    if (params.tkv_scratch_grown) {
+        unset_env("LLAMA_TKV_SCRATCH");
+        params.tkv_scratch_grown = false;
+    }
+    if (params.tkv_auto_untiered) {
+        common_set_env("LLAMA_TKV_HOT", "auto");
+        params.tkv_auto_untiered = false;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1575,6 +1666,27 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
     };
 
+    // --kv-tier auto with experts in host memory and no MoE cache: the tier saves VRAM the experts do not use, and its
+    // pinned store takes host RAM from the experts' page cache (round 14: -cmoe at 560K decoded 40.9 tok/s tiered,
+    // 51.9 untiered, 15x the major faults), so stay untiered when the plain cache fits
+    {
+        const char * env_tkv = getenv("LLAMA_TKV_HOT");
+        bool host_experts = false;
+        for (const auto & tbo : params.tensor_buft_overrides) {
+            host_experts = host_experts || (tbo.pattern != nullptr && strstr(tbo.pattern, "exps") != nullptr &&
+                                            tbo.buft != nullptr && ggml_backend_buft_is_host(tbo.buft));
+        }
+        const bool moe_cache = params.moe_cache_auto || params.moe_cache_size > 0;
+        if (env_tkv != nullptr && strcmp(env_tkv, "auto") == 0 && host_experts && !moe_cache && params.n_parallel <= 1 &&
+                common_fit_untiered_fits(params.model.get_paths(), &mparams, &cparams, params.fit_params_target.data(),
+                    has_draft || spec_mtp ? &extra : nullptr,
+                    params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR)) {
+            common_set_env("LLAMA_TKV_HOT", "0");
+            params.tkv_auto_untiered = true;
+            COM_INF("%s", "--kv-tier auto: experts are in host memory and the plain KV cache fits in free memory, staying untiered (it decodes faster)\n");
+        }
+    }
+
     const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
@@ -1596,6 +1708,7 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         // after the one-GPU placement, so the ubatch grows into what is left on the GPU the model loads on
         common_fit_apply_ubatch(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
         common_fit_apply_moe_cache_ubatch(params, mparams, cparams, has_draft || spec_mtp, log_level);
+        common_fit_apply_tkv_pcache(params, mparams, cparams, has_draft || spec_mtp ? &extra : nullptr, log_level);
     }
 }
 

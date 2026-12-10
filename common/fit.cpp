@@ -1788,7 +1788,8 @@ uint32_t common_fit_n_ubatch(
         bool extra_follows,
         int64_t host_free,
         size_t moe_cache_share,
-        ggml_log_level log_level) {
+        ggml_log_level log_level,
+        size_t ctx_growth_ok) {
     constexpr int64_t MiB = 1024*1024;
     constexpr int64_t host_margin = 1024*MiB;
 
@@ -1851,7 +1852,7 @@ uint32_t common_fit_n_ubatch(
             ctx0 = dmds[0].mb.context;
 
             // a cache that grows with the ubatch is a sliding-window cache (n_swa + n_ubatch cells), which every decode step reads
-            if (context_bytes(dmds) > context_ref) {
+            if (context_bytes(dmds) > context_ref + ctx_growth_ok) {
                 LOG_TRC("%s: n_ubatch=%" PRIu32 " grows the context memory (sliding-window cache), keeping n_ubatch=%" PRIu32 "\n",
                     __func__, cparams->n_ubatch, n_ubatch_prev);
                 fits = false;
@@ -2284,4 +2285,189 @@ void common_fit_print(
     printf("%zu ", dmd.back().mb.context/1024/1024);
     printf("%zu ", dmd.back().mb.compute/1024/1024);
     printf("\n");
+}
+
+// LLAMA_TKV_PCACHE is read by every load, so the measurements below set it; a variable the fit set and did not keep is
+// removed again (an empty value would read as 0 cells)
+static void common_fit_unset_env(const char * name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+bool common_fit_untiered_fits(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        const llama_context_params * cparams,
+        const size_t * margins,
+        const common_fit_extra_model * extra,
+        ggml_log_level log_level) {
+    const char * env = getenv("LLAMA_TKV_HOT");
+    const std::string saved = env ? env : "";
+    common_set_env("LLAMA_TKV_HOT", "0");
+    bool fits = false;
+    try {
+        std::vector<ggml_backend_dev_t> devs;
+        uint32_t hp_ngl = 0;
+        uint32_t hp_nsk = 0;
+        uint32_t hp_nct = 0;
+        uint32_t hp_nex = 0;
+        std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
+            paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+        bool outside = false;
+        if (!devs.empty() && extra != nullptr) {
+            extra->cparams->n_ctx = cparams->n_ctx;
+            const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
+            for (size_t id = 0; !outside && id < dmds.size(); id++) {
+                dmds[id].mb.model   += dmds_extra[id].mb.model;
+                dmds[id].mb.context += dmds_extra[id].mb.context;
+                dmds[id].mb.compute += dmds_extra[id].mb.compute;
+            }
+        }
+        fits = !devs.empty() && !outside;
+        for (size_t id = 0; fits && id < devs.size(); id++) {
+            fits = !common_fit_dev_shares_host_memory(devs[id]) &&
+                int64_t(dmds[id].free) - int64_t(dmds[id].mb.total()) - int64_t(margins[id]) >= 0;
+        }
+    } catch (const std::runtime_error & e) {
+        LOG_WRN("%s: failed to measure an untiered KV cache: %s\n", __func__, e.what());
+        fits = false;
+    }
+    if (env) {
+        common_set_env("LLAMA_TKV_HOT", saved);
+    } else {
+        common_fit_unset_env("LLAMA_TKV_HOT");
+    }
+    return fits;
+}
+
+uint32_t common_fit_tkv_pcache(
+        const std::vector<std::string> & paths_model,
+        const llama_model_params * mparams,
+        const llama_context_params * cparams,
+        const size_t * margins,
+        const common_fit_extra_model * extra,
+        uint32_t pcache_def,
+        uint32_t step,
+        uint32_t pcache_max,
+        ggml_log_level log_level) {
+    constexpr int64_t MiB = 1024*1024;
+    // what the measurement does not see: the attention's F16 copy of the window comes from the pool (about 2 KB per
+    // cell); round 9 measured the peak of a 560K prompt 0.2 GB below the projection at 163,840 and 262,144 cells, so a
+    // tenth more per cell and a small reserve cover it
+    constexpr int64_t reserve    = 512*MiB;
+    constexpr double  per_cell_x = 1.1;
+    // the spill area grows with the prefix: spills start only once the context passes the prefix, when a chunk's union
+    // is already large, and the first chunk past it spills about 13-15% of the prefix (round 11: 27-29K cells behind
+    // 212,992, 35,352 behind 229,376, which overflowed a 7:1 spill area of 32,768); a fifth leaves room for it
+    const bool set_scratch = getenv("LLAMA_TKV_SCRATCH") == nullptr;
+    auto scratch_for = [](uint32_t pcache) { return std::max<uint32_t>(16384, GGML_PAD(pcache/5, 8192)); };
+
+    // memory left above the margin of each device with the given cache prefix, false if it cannot be measured
+    auto measure = [&](uint32_t pcache, std::vector<int64_t> & room) -> bool {
+        common_set_env("LLAMA_TKV_PCACHE", std::to_string(pcache));
+        if (set_scratch) {
+            common_set_env("LLAMA_TKV_SCRATCH", std::to_string(scratch_for(pcache)));
+        }
+        try {
+            std::vector<ggml_backend_dev_t> devs;
+            uint32_t hp_ngl = 0;
+            uint32_t hp_nsk = 0;
+            uint32_t hp_nct = 0;
+            uint32_t hp_nex = 0;
+            std::vector<llama_device_memory_data> dmds = common_get_device_memory_data_impl(
+                paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, log_level);
+            if (devs.empty()) {
+                return false;
+            }
+            if (extra != nullptr) {
+                extra->cparams->n_ctx = cparams->n_ctx;
+                bool outside = false;
+                const std::vector<llama_device_memory_data> dmds_extra = common_fit_extra_memory(extra, devs, outside, log_level);
+                if (outside) {
+                    return false;
+                }
+                for (size_t id = 0; id < dmds.size(); id++) {
+                    dmds[id].mb.model   += dmds_extra[id].mb.model;
+                    dmds[id].mb.context += dmds_extra[id].mb.context;
+                    dmds[id].mb.compute += dmds_extra[id].mb.compute;
+                }
+            }
+            room.assign(devs.size(), 0);
+            for (size_t id = 0; id < devs.size(); id++) {
+                if (common_fit_dev_shares_host_memory(devs[id])) {
+                    return false; // an integrated GPU takes host memory, which this budget does not see
+                }
+                room[id] = dmds[id].free - int64_t(dmds[id].mb.total()) - int64_t(margins[id]);
+                LOG_TRC("%s: pcache=%" PRIu32 ", id=%zu: %" PRId64 " MiB above the margin\n", __func__, pcache, id, room[id]/MiB);
+            }
+            return true;
+        } catch (const std::runtime_error & e) {
+            LOG_WRN("%s: failed to measure memory with a cache prefix of %" PRIu32 " cells: %s\n", __func__, pcache, e.what());
+            return false;
+        }
+    };
+    auto fits = [](const std::vector<int64_t> & room) {
+        for (const int64_t r : room) {
+            if (r < 0) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<int64_t> room0;
+    std::vector<int64_t> room1;
+    const uint32_t probe = std::min(pcache_max, pcache_def + step);
+    auto keep_default = [&]() {
+        common_fit_unset_env("LLAMA_TKV_PCACHE");
+        if (set_scratch) {
+            common_fit_unset_env("LLAMA_TKV_SCRATCH");
+        }
+        return 0u;
+    };
+    if (probe <= pcache_def || !measure(pcache_def, room0) || !measure(probe, room1) || !fits(room1)) {
+        return keep_default();
+    }
+    // the device the cache grows on and its bytes per cell (region, mask and window buffers; measured, not assumed)
+    size_t  idev = 0;
+    int64_t grow = 0;
+    for (size_t id = 0; id < room0.size(); id++) {
+        if (room0[id] - room1[id] > grow) {
+            grow = room0[id] - room1[id];
+            idev = id;
+        }
+    }
+    if (grow <= 0) {
+        return keep_default(); // the cache does not tier with these parameters
+    }
+    const double per_cell = double(grow)/double(probe - pcache_def);
+    // the prefix fits when its device keeps the reserve plus the unmeasured part of its cost above the margin
+    auto fits_dev = [&](uint32_t pcache, const std::vector<int64_t> & room) {
+        for (size_t id = 0; id < room.size(); id++) {
+            const int64_t need = id == idev ? reserve + int64_t(double(pcache - pcache_def)*per_cell*(per_cell_x - 1.0)) : 0;
+            if (room[id] < need) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const double budget = double(room0[idev] - reserve)/(per_cell_x*per_cell);
+    uint32_t pcache = budget > 0.0 ? pcache_def + uint32_t(std::min(budget, double(pcache_max)))/step*step : pcache_def;
+    pcache = std::min(pcache, pcache_max);
+    // buffers grow in steps (the window is padded), so check the choice and step back until it fits
+    std::vector<int64_t> room;
+    while (pcache > pcache_def && !(pcache == probe ? fits_dev(pcache, room1) : measure(pcache, room) && fits_dev(pcache, room))) {
+        pcache -= step;
+    }
+    if (pcache <= pcache_def) {
+        return keep_default();
+    }
+    common_set_env("LLAMA_TKV_PCACHE", std::to_string(pcache));
+    if (set_scratch) {
+        common_set_env("LLAMA_TKV_SCRATCH", std::to_string(scratch_for(pcache)));
+    }
+    return pcache;
 }

@@ -55,6 +55,31 @@ uint32_t common_fit_n_ubatch(
                                bool   extra_follows, // the extra context has no n_ubatch of its own and grows with the main one
                             int64_t   host_free,     // available system memory in bytes, -1 to skip the host check
                              size_t   moe_cache_share, // bytes of cparams->moe_cache_size (device 0) the ubatch may take, 0 for none
+                     ggml_log_level   log_level,
+                             size_t   ctx_growth_ok = 0); // context growth in bytes accepted (a tiered KV ring follows the ubatch)
+
+// to call after common_fit_n_ubatch, for a tiered KV cache: returns the cache prefix (LLAMA_TKV_PCACHE, cells per layer)
+// that fits in what is left above the margins, in steps of step cells from pcache_def up to pcache_max, and sets the
+// variable to it; returns 0 and leaves the variable unset if the cache does not grow (no tier, no room, no measurement)
+uint32_t common_fit_tkv_pcache(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+         const llama_context_params * cparams,
+                       const size_t * margins,
+       const common_fit_extra_model * extra,
+                           uint32_t   pcache_def,
+                           uint32_t   step,
+                           uint32_t   pcache_max,
+                     ggml_log_level   log_level);
+
+// for --kv-tier auto: true when the model and an untiered KV cache (LLAMA_TKV_HOT=0 while measuring) fit above the
+// margins of every device; the variable is restored before returning
+bool common_fit_untiered_fits(
+     const std::vector<std::string> & paths_model,
+           const llama_model_params * mparams,
+         const llama_context_params * cparams,
+                       const size_t * margins,
+       const common_fit_extra_model * extra,
                      ggml_log_level   log_level);
 
 // MoE cache v2 (opt-in, LLAMA_MOE_CACHE_V2=1), to call after common_fit_n_ubatch, returns the new n_ubatch

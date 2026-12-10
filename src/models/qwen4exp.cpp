@@ -973,12 +973,62 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    cb(score, "indexer_score", il);
-
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
+
+    // TKV: the scores of a large ubatch are [n_pool, n_tokens] F32, 2 GiB at -c 1M -ub 2048, most of the compute
+    // buffer. Score and pick them in chunks of rows (LLAMA_TKV_IDX_ROWS, default 512, 0 off): the picks of a row do not
+    // depend on the other rows, and they carry their visibility (-1: dead), so no chunk's scores outlive its top-k
+    static const int64_t idx_rows = [] {
+        const char * e = getenv("LLAMA_TKV_IDX_ROWS");
+        return e ? std::max<int64_t>(0, strtoll(e, nullptr, 10)) : 512;
+    }();
+    ggml_tensor * score = nullptr;
+    ggml_tensor * top_k = nullptr;
+    ggml_tensor * picks_live = nullptr; // I32 [n_top_pool, n_tokens], -1 for a dead pick
+    // a pick is dead (score -inf) exactly when its pool lies outside the token's visible range [lo, hi) of the I32
+    // pool mask: the scores inside are sums of rectified head scores, >= 0. F32 (p + 1)*live - 1, without gathering
+    // the picked scores (a get_rows of one float per pick costs about as much as the indexer itself)
+    auto picks_by_range = [&](ggml_tensor * k_c, ggml_tensor * m_c) -> ggml_tensor * {
+        const int64_t nr = k_c->ne[1];
+        ggml_tensor * lo = ggml_cast(ctx0, ggml_view_2d(ctx0, m_c, 1, nr, m_c->nb[1], 0), GGML_TYPE_F32);                      // [1, nr]
+        ggml_tensor * hi = ggml_cast(ctx0, ggml_view_2d(ctx0, m_c, 1, nr, m_c->nb[1], ggml_element_size(m_c)), GGML_TYPE_F32); // [1, nr]
+        ggml_tensor * p  = ggml_cast(ctx0, k_c, GGML_TYPE_F32);                                                                // [n_top, nr]
+        ggml_tensor * ge = ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, p, lo),  1.0f,  0.5f)); // p >= lo
+        ggml_tensor * lt = ggml_step(ctx0, ggml_scale_bias(ctx0, ggml_sub(ctx0, p, hi), -1.0f, -0.5f)); // p <  hi
+        ggml_tensor * pk = ggml_scale_bias(ctx0, p, 1.0f, 1.0f);
+        return ggml_scale_bias(ctx0, ggml_mul(ctx0, pk, ggml_mul(ctx0, ge, lt)), 1.0f, -1.0f);
+    };
+    const bool mask_range = inp_kpool->pool_mask->type == GGML_TYPE_I32;
+    if (mctx_hyb->get_attn()->tkv_enabled() && cparams.fused_top_k_mask && idx_rows > 0 && n_tokens > idx_rows) {
+        for (int64_t r0 = 0; r0 < n_tokens; r0 += idx_rows) {
+            const int64_t nr = std::min<int64_t>(idx_rows, n_tokens - r0);
+            ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nr, q->nb[1], q->nb[2], r0*q->nb[2]);
+            ggml_tensor * w_c = ggml_view_2d(ctx0, weights, weights->ne[0], nr, weights->nb[1], r0*weights->nb[1]);
+            ggml_tensor * m_c = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], nr, inp_kpool->pool_mask->nb[1],
+                    r0*inp_kpool->pool_mask->nb[1]);
+            ggml_tensor * s_c = ggml_lightning_indexer(ctx0, q_c, pooled, w_c, m_c); // [n_pool, nr]
+            cb(s_c, "indexer_score", il);
+            ggml_tensor * k_c = ggml_top_k(ctx0, s_c, n_top_pool);
+            ggml_tensor * pk  = nullptr;
+            if (mask_range) {
+                pk = picks_by_range(k_c, m_c);
+            } else {
+                ggml_tensor * ts = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, s_c, 1, n_pool, nr), k_c); // [1, n_top_pool, nr]
+                ggml_tensor * lv = ggml_reshape_2d(ctx0, ggml_clamp(ctx0, ggml_scale_bias(ctx0, ts, 1.0f, 1.0f), 0.0f, 1.0f), n_top_pool, nr);
+                pk = ggml_scale_bias(ctx0, ggml_cast(ctx0, k_c, GGML_TYPE_F32), 1.0f, 1.0f);
+                pk = ggml_scale_bias(ctx0, ggml_mul(ctx0, pk, lv), 1.0f, -1.0f); // (p + 1)*live - 1
+            }
+            picks_live = picks_live ? ggml_concat(ctx0, picks_live, pk, 1) : pk;
+        }
+        picks_live = ggml_cast(ctx0, picks_live, GGML_TYPE_I32);
+        cb(picks_live, "indexer_top_k", il);
+    } else {
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+        cb(score, "indexer_score", il);
+
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+        cb(top_k, "indexer_top_k", il);
+    }
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
@@ -990,16 +1040,32 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         // TKV: a ubatch larger than the attention chunk leaves its mask inputs to build_attn_qsa, see qsa_chunks
+        if (mctx_hyb->get_attn()->tkv_enabled() && inp_kpool->chunk > 0 && n_tokens > inp_kpool->chunk && picks_live) {
+            qsa_ch.chunk = inp_kpool->chunk;
+            qsa_ch.keep  = keep;
+            qsa_ch.top_k = picks_live;
+            qsa_ch.score = nullptr;
+            qsa_ch.pools = inp_kpool->lean ? nullptr : inp_kpool->pool_idxs;
+            qsa_ch.tail  = inp_kpool->tail_idxs;
+            qsa_ch.op0   = mctx_hyb->get_attn()->tkv_layer(il) + 1;
+            qsa_ch.op1   = mctx_hyb->get_attn()->tkv_ident();
+            return nullptr;
+        }
         if (mctx_hyb->get_attn()->tkv_enabled() && inp_kpool->chunk > 0 && n_tokens > inp_kpool->chunk) {
             qsa_ch.chunk = inp_kpool->chunk;
             qsa_ch.keep  = keep;
             // the picks carry their visibility (-1: dead), so the chunks need not keep the [n_pool, n_tokens] scores
             // alive: each layer's scores would otherwise stay through all its chunks and the compute buffer grows
-            ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
-            ggml_tensor * live      = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
-            live = ggml_reshape_2d(ctx0, live, n_top_pool, n_tokens);
-            ggml_tensor * picks = ggml_scale_bias(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), 1.0f, 1.0f);
-            picks = ggml_scale_bias(ctx0, ggml_mul(ctx0, picks, live), 1.0f, -1.0f); // (p + 1)*live - 1
+            ggml_tensor * picks = nullptr;
+            if (mask_range) {
+                picks = picks_by_range(top_k, inp_kpool->pool_mask);
+            } else {
+                ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
+                ggml_tensor * live      = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+                live = ggml_reshape_2d(ctx0, live, n_top_pool, n_tokens);
+                picks = ggml_scale_bias(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), 1.0f, 1.0f);
+                picks = ggml_scale_bias(ctx0, ggml_mul(ctx0, picks, live), 1.0f, -1.0f); // (p + 1)*live - 1
+            }
             qsa_ch.top_k = ggml_cast(ctx0, picks, GGML_TYPE_I32);
             qsa_ch.score = nullptr;
             qsa_ch.pools = inp_kpool->lean ? nullptr : inp_kpool->pool_idxs;
@@ -1008,7 +1074,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             qsa_ch.op1   = mctx_hyb->get_attn()->tkv_ident();
             return nullptr;
         }
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->lean ? nullptr : inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        ggml_tensor * sel  = picks_live ?
+            ggml_top_k_mask(ctx0, keep, picks_live, nullptr, inp_kpool->lean ? nullptr : inp_kpool->pool_idxs, inp_kpool->tail_idxs) :
+            ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->lean ? nullptr : inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
         if (mctx_hyb->get_attn()->tkv_enabled()) {
@@ -1152,26 +1220,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
             ggml_tensor * q_c = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], nr, q->nb[1], q->nb[2], r0*q->nb[2]);
             ggml_tensor * o   = build_attn_mha(q_c, k, v, sel_c, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
-            // a copy of the chunk's rows: the attention node's allocation carries the backend's workspace, which a
-            // view kept until the concat would hold for every chunk
-            o = ggml_cont(ctx0, o);
+            GGML_ASSERT(ggml_is_contiguous(o) && o->ne[1] == nr);
 
-            outs.push_back(o);
+            // one copy of each chunk's rows into the layer's output, right after its attention: the first chunk padded
+            // to all rows, the next ones set into it in place (a pairwise concat copied every row log2(n_chunks) times)
+            outs.push_back(outs.empty() ? ggml_pad(ctx0, o, 0, (int) (n_rows - nr), 0, 0) :
+                    ggml_set_2d_inplace(ctx0, outs[0], o, outs[0]->nb[1], r0*outs[0]->nb[1]));
+            outs[0] = outs.back();
+            outs.resize(1);
             prev = o;
         }
         qsa_ch = {};
 
-        // pairwise, so that no output is copied more than log2(n_chunks) times
-        while (outs.size() > 1) {
-            std::vector<ggml_tensor *> next;
-            for (size_t i = 0; i + 1 < outs.size(); i += 2) {
-                next.push_back(ggml_concat(ctx0, outs[i], outs[i + 1], 1));
-            }
-            if (outs.size() % 2) {
-                next.push_back(outs.back());
-            }
-            outs.swap(next);
-        }
         ggml_tensor * cur = outs[0];
         cb(cur, "kqv_out", il);
         if (inp->self_v_rot[il]) {
@@ -1561,6 +1621,78 @@ public:
     std::vector<llama_token> prev;
 };
 
+// the PLE table rows of one token, given its n-gram context ctx[0..n_gram) (the token, then its predecessors
+// nearest first, already cut at EOS)
+static void qwen4exp_ple_rows(const llama_hparams & hparams, const int64_t * ctx, int32_t * out) {
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+// advise the PLE rows of a token batch before decode() waits for the previous ubatch, so the reads of the lazily
+// mapped table overlap with that ubatch on the device instead of stalling it after the wait
+// a token needs its predecessors in the batch itself; the few at the start of a sequence are left to the input
+void llama_model_qwen4exp::prefetch_batch(const llama_batch & batch) const {
+    ple_prefetched = 0;
+
+    ggml_tensor * ple = per_layer_tok_embd;
+    if (!ple || !can_prefetch.count(ple) || !batch.token || batch.embd || batch.n_tokens <= 16) {
+        return;
+    }
+
+    const int64_t n_gram  = hparams.ple_ngram_size;
+    const int64_t n_heads = hparams.ple_n_heads;
+    const int64_t eos     = hparams.ple_eos_token_id;
+
+    std::vector<int32_t> idx;
+    idx.reserve((size_t) batch.n_tokens * n_heads);
+    std::vector<int64_t> ctx(n_gram);
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        if (batch.n_seq_id && batch.n_seq_id[i] != 1) {
+            return;
+        }
+        const llama_seq_id seq = batch.seq_id ? batch.seq_id[i][0] : 0;
+        ctx[0] = batch.token[i];
+        bool known = true;
+        bool cut   = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            if (cut) {
+                ctx[s] = eos;
+                continue;
+            }
+            const int64_t j = i - s;
+            if (j < 0 || (batch.seq_id && batch.seq_id[j][0] != seq) || (batch.pos && batch.pos[j] != batch.pos[i] - s)) {
+                known = false;
+                break;
+            }
+            const llama_token t = batch.token[j];
+            cut = t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        if (!known) {
+            continue;
+        }
+        idx.resize(idx.size() + n_heads);
+        qwen4exp_ple_rows(hparams, ctx.data(), idx.data() + idx.size() - n_heads);
+    }
+
+    llama_prefetch_rows(ple, idx.data(), idx.size());
+
+    ple_prefetched = batch.n_tokens;
+}
+
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hparams = model.hparams;
 
@@ -1578,7 +1710,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hparams.ple_ngram_size;
     const int64_t n_heads  = hparams.ple_n_heads;
-    const int64_t per_gram = hparams.ple_heads_per_ngram;
     const int64_t eos      = hparams.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
@@ -1608,18 +1739,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             ctx[s] = cut ? eos : t;
         }
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_rows(hparams, ctx.data(), idx.data() + i * n_heads);
     }
 
     // row-paired table: gather stored row id/2, then keep half id%2 of each gathered pair
@@ -1637,7 +1757,13 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
-            llama_prefetch_rows(ple, idx.data(), idx.size());
+            // prefetch_batch() advised every token with its predecessors in the batch; the first ones of the ubatch
+            // may lack theirs there, so only they are left
+            auto & covered = static_cast<const llama_model_qwen4exp &>(model).ple_prefetched;
+            const bool pre = covered >= n_tokens;
+            covered = pre ? covered - n_tokens : 0;
+            const int64_t n_pf = pre ? std::min(n_tokens, n_prev) : n_tokens;
+            llama_prefetch_rows(ple, idx.data(), n_pf * n_heads);
         }
     }
 

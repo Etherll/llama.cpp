@@ -39,14 +39,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                 uint32_t   attn_n_ubatch) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr, attn_n_ubatch),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -76,7 +77,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // TKV: keep the picked groups of a prefill ubatch inside the device scratch area
-    n_ubatch = get_mem_attn()->tkv_ub_limit(n_ubatch);
+    n_ubatch = get_mem_attn()->tkv_ub_limit(n_ubatch, balloc.get_n_tokens());
 
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     do {
@@ -624,7 +625,11 @@ bool llama_memory_hybrid_idx_context::kpool_identity() const {
         const char * env = getenv("LLAMA_QSA_VIEW");
         return env == nullptr || atoi(env) != 0;
     }();
-    if (!enabled || mem == nullptr || mem->get_mem_idx() == nullptr || kpool_st == nullptr) {
+    if (mem == nullptr || mem->get_mem_idx() == nullptr || kpool_st == nullptr) {
+        return false;
+    }
+    // the switch turns off the view of a plain cache; the compact indexer cache (tiered) has no other layout
+    if (!enabled && !mem->get_mem_idx()->idx_compact()) {
         return false;
     }
     if (mem->get_mem_idx()->get_n_stream() != 1) {

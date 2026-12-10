@@ -1,5 +1,6 @@
 #include "qsa-topk-sparse.cuh"
 #include "graph.cuh"
+#include "top-k-mask.cuh"
 
 #include <cstdlib>
 #include <unordered_map>
@@ -41,6 +42,7 @@ static thread_local std::unordered_map<const ggml_tensor *, ggml_tensor *> qsa_p
 static thread_local std::unordered_set<const ggml_tensor *>                qsa_skip;
 static thread_local const ggml_tensor *                                     qsa_gather_mask = nullptr;
 static thread_local const ggml_tensor *                                     qsa_gather_topk = nullptr;
+static thread_local int                                                     qsa_gather_ncols1 = 1;
 
 static bool qsa_is_view(const ggml_tensor * t) {
     return t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE ||
@@ -128,17 +130,27 @@ bool ggml_cuda_qsa_topk_sparse_plan(ggml_backend_cuda_context & ctx, const ggml_
             !ctx.stream_context().concurrent_events.empty()) {
         return false;
     }
-    // a tiered KV cache (op_params[1]) places its groups in the mask op itself (top-k-mask.cu), so the op has to run
+    // a tiered KV cache (op_params[1]) places its groups in the mask op itself (top-k-mask.cu): the op then runs at the
+    // attention node, and writes the lists itself when the attention is a gather. GGML_CUDA_TKV_LISTS=0 keeps it dense
     if (ggml_get_op_params_i32(t, 1) != 0) {
-        return false;
+        static const bool tkv_lists = [] {
+            const char * e = getenv("GGML_CUDA_TKV_LISTS");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        if (!tkv_lists || !ggml_cuda_tkv_is_tiered(t)) {
+            return false;
+        }
     }
     const ggml_tensor * mask = t->src[0];
     const int64_t n_kv = t->ne[0];
-    if (qsa_topk_sparse_max_nkv() > 0 && n_kv > qsa_topk_sparse_max_nkv()) {
+    // a tiered node of any size can wait for its attention: an 8-query tile gather takes its bits (global memory), a
+    // one-query gather its lists only within the limits below, and any other attention gets the dense mask
+    const bool tiered = ggml_get_op_params_i32(t, 1) != 0;
+    if (!tiered && qsa_topk_sparse_max_nkv() > 0 && n_kv > qsa_topk_sparse_max_nkv()) {
         return false;
     }
-    if (t->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || t->ne[1] > QSA_TOPK_SPARSE_MAX_ROWS || t->ne[2] != 1 ||
-            t->ne[3] != 1 || !ggml_is_contiguous(t) || size_t((n_kv + 31)/32)*sizeof(uint32_t) > QSA_TOPK_SPARSE_MAX_BITS_SMEM) {
+    if (t->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || t->ne[2] != 1 || t->ne[3] != 1 || !ggml_is_contiguous(t) ||
+            (!tiered && (t->ne[1] > QSA_TOPK_SPARSE_MAX_ROWS || size_t((n_kv + 31)/32)*sizeof(uint32_t) > QSA_TOPK_SPARSE_MAX_BITS_SMEM))) {
         return false;
     }
 
@@ -176,7 +188,7 @@ bool ggml_cuda_qsa_topk_sparse_skip(const ggml_tensor * dst) {
     return !qsa_skip.empty() && qsa_skip.erase(dst) > 0;
 }
 
-void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, bool gather) {
+void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, bool sparse, int ncols1) {
     qsa_gather_mask = nullptr;
     qsa_gather_topk = nullptr;
     if (qsa_plans.empty()) {
@@ -189,12 +201,17 @@ void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const gg
     ggml_tensor * t = it->second;
     qsa_plans.erase(it);
 
+    const bool tiered = ggml_get_op_params_i32(t, 1) != 0;
+    const bool lists  = t->ne[1] <= QSA_TOPK_SPARSE_MAX_ROWS &&
+        size_t((t->ne[0] + 31)/32)*sizeof(uint32_t) <= QSA_TOPK_SPARSE_MAX_BITS_SMEM;
+    const bool gather = sparse && ((ncols1 == 1 && lists) || (ncols1 == 8 && tiered));
     if (gather && dst->src[0]->ne[1] <= t->ne[1]) {
-        qsa_gather_mask = dst->src[3];
-        qsa_gather_topk = t;
+        qsa_gather_mask   = dst->src[3];
+        qsa_gather_topk   = t;
+        qsa_gather_ncols1 = ncols1;
         return;
     }
-    ggml_cuda_top_k_mask_run(ctx, t);
+    ggml_cuda_op_top_k_mask(ctx, t); // the node left the skip set when it was skipped: this runs it, tiered or not
 }
 
 // one block per query: the cells of its live picks and extra cells whose mask value is finite, ascending and once each,
@@ -307,12 +324,15 @@ bool ggml_cuda_qsa_topk_sparse_compact(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
         cudaStream_t stream) {
     const ggml_tensor * t = qsa_gather_topk;
-    if (!t || mask != qsa_gather_mask) {
+    if (!t || mask != qsa_gather_mask || qsa_gather_ncols1 != 1) {
         return false;
     }
     qsa_gather_mask = nullptr;
     qsa_gather_topk = nullptr;
     GGML_ASSERT(ncols1 == 1 && mask->ne[3] == 1 && n_queries <= t->ne[1]);
+    if (ggml_get_op_params_i32(t, 1) != 0) {
+        return ggml_cuda_tkv_lists(const_cast<ggml_tensor *>(t), indices, counts, n_queries, n_kv_max, stream);
+    }
 
     const ggml_tensor * src    = t->src[0];
     const ggml_tensor * top_k  = t->src[1];
@@ -343,6 +363,19 @@ bool ggml_cuda_qsa_topk_sparse_compact(
     return true;
 }
 
+bool ggml_cuda_qsa_topk_sparse_bits(
+        const ggml_tensor * mask, uint32_t * bits, int32_t n_queries, int32_t ncols1, int32_t n_words, cudaStream_t stream) {
+    const ggml_tensor * t = qsa_gather_topk;
+    if (!t || mask != qsa_gather_mask || qsa_gather_ncols1 != 8) {
+        return false;
+    }
+    qsa_gather_mask = nullptr;
+    qsa_gather_topk = nullptr;
+    // prepare() hands an 8-query tile gather only to a tiered node, and the compaction asks only for such a tile
+    GGML_ASSERT(ncols1 == 8 && mask->ne[3] == 1 && n_queries <= t->ne[1] && ggml_get_op_params_i32(t, 1) != 0);
+    return ggml_cuda_tkv_bits(const_cast<ggml_tensor *>(t), bits, n_queries, n_words, stream);
+}
+
 #else
 
 void ggml_cuda_qsa_topk_sparse_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
@@ -359,8 +392,14 @@ bool ggml_cuda_qsa_topk_sparse_skip(const ggml_tensor * dst) {
     return false;
 }
 
-void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, bool gather) {
-    GGML_UNUSED_VARS(ctx, dst, gather);
+void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, bool sparse, int ncols1) {
+    GGML_UNUSED_VARS(ctx, dst, sparse, ncols1);
+}
+
+bool ggml_cuda_qsa_topk_sparse_bits(
+        const ggml_tensor * mask, uint32_t * bits, int32_t n_queries, int32_t ncols1, int32_t n_words, cudaStream_t stream) {
+    GGML_UNUSED_VARS(mask, bits, n_queries, ncols1, n_words, stream);
+    return false;
 }
 
 bool ggml_cuda_qsa_topk_sparse_compact(

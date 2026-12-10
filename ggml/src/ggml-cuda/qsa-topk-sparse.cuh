@@ -15,12 +15,18 @@ bool ggml_cuda_qsa_topk_sparse_plan(ggml_backend_cuda_context & ctx, const ggml_
 // in ggml_cuda_op_top_k_mask: true if the node is planned and must not run now
 bool ggml_cuda_qsa_topk_sparse_skip(const ggml_tensor * dst);
 
-// at the start of launch_fattn: builds the dense mask now unless the launch is a one-query sparse gather
-void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, bool gather);
+// at the start of launch_fattn: builds the dense mask now unless the launch is a one-query sparse gather, or (a tiered
+// cache) a sparse gather of 8-query tiles
+void ggml_cuda_qsa_topk_sparse_prepare(ggml_backend_cuda_context & ctx, const ggml_tensor * dst, bool sparse, int ncols1);
 
 // in place of the mask compaction: true if the lists were built from the picks
 bool ggml_cuda_qsa_topk_sparse_compact(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max,
         cudaStream_t stream);
+
+// in place of the first pass of the two-pass mask compaction (8-query tiles): true if the tiered cache wrote the mask
+// only at the cells the tiles list and filled bits (n_lists x n_words) from its picks
+bool ggml_cuda_qsa_topk_sparse_bits(
+        const ggml_tensor * mask, uint32_t * bits, int32_t n_queries, int32_t ncols1, int32_t n_words, cudaStream_t stream);
 
 void ggml_cuda_top_k_mask_run(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
