@@ -2990,6 +2990,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     output_swaps.clear();
     embd_batch_idxs.clear();
 
+    // before init_batch(), which waits for the previous ubatch (the tiered cache reads its peak)
+    model.prefetch_batch(balloc->get_batch());
+
     sched_reserve();
 
     bool did_optimize = false;
@@ -5740,6 +5743,10 @@ public:
 
     size_t n_bytes() override {
         return size_written;
+    }
+
+    bool counting() const override {
+        return true;
     }
 
 private:

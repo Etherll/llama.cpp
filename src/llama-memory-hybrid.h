@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* TKV: the context's ubatch (0: unknown) */
+                 uint32_t   attn_n_ubatch = 0);
 
     ~llama_memory_hybrid() = default;
 

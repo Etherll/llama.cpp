@@ -5,6 +5,7 @@
 #include "llama-model-loader.h"
 
 // note: almost all graphs require at least sqrtf, so include cmath globally
+#include <atomic>
 #include <cmath>
 #include <map>
 
@@ -3252,6 +3253,11 @@ struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 
     class llm_graph_input_kpool;
+
+    void prefetch_batch(const llama_batch & batch) const override;
+
+    // tokens of the current batch whose PLE rows prefetch_batch() already advised; the PLE input skips them
+    mutable std::atomic<int64_t> ple_prefetched { 0 };
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

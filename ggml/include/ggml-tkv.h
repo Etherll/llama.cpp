@@ -20,17 +20,16 @@ struct ggml_tkv_params {
     size_t   row_v;       // bytes of one V cell row
     int64_t  n_cells;     // logical cells
     int64_t  n_ring;      // device cells of one layer's ring, multiple of 4
-    int64_t  n_cache;     // device cells of one layer's cache that a decode ubatch addresses, multiple of 16
+    int64_t  n_cache;     // device cells of the smallest cache prefix a ubatch addresses, multiple of 16
     int64_t  n_pcache;    // device cells of one layer's whole cache, a multiple of n_cache
     int64_t  n_scratch;   // device cells of one layer's spill area for larger ubatches
     int64_t  n_total;     // device cells of the shared tensor, checked against the layout
     void *   k_dev;       // device base of the shared K tensor
     void *   v_dev;
-    int64_t  n_dec;       // out: leading cells of a layer's region [ring | decode spill | cache | spill] that a decode ubatch addresses
     int64_t  n_fixed;     // out: cells of a layer's region before the spill area
     int      id;          // out: id of this cache, 1.., for op_params[1] of the mask nodes ([0] is the layer + 1)
     int64_t  n_region;    // out: cells of a layer's region, larger ubatches address a prefix of it
-    // out: a larger ubatch addresses [ring | decode spill | cache prefix | spill] with n_kv cells: the cache prefix
+    // out: a larger ubatch addresses [ring | cache prefix | spill] with n_kv cells: the cache prefix
     // is min(n_pcache, n_kv - n_cache_base - n_spill_min), the spill area the cells after it
     int64_t  n_cache_base;
     int64_t  n_spill_min;
@@ -54,6 +53,9 @@ struct ggml_tkv_api {
     // cells were removed: drop the device cache's copies and its use history, so the next prompt places its groups as
     // on a fresh cache and gives the same results
     void    (*forget)(void * h);
+    // the cells from cell0 on were removed and the cells before it kept (a truncated sequence): the store holds nothing
+    // a later write of those cells must load, and the device cache's copies of their groups are dropped
+    void    (*drop_from)(void * h, int64_t cell0);
 };
 
 #ifdef __cplusplus

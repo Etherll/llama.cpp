@@ -1115,6 +1115,10 @@ struct llama_model {
     // graph size budget: max graph nodes per model tensor
     virtual uint32_t graph_nodes_per_tensor() const { return 8; }
 
+    // called by decode() before the memory syncs with the previous ubatch, so host-side reads of
+    // lazily mapped weights for this batch can start while the device still runs the previous one
+    virtual void prefetch_batch(const llama_batch & /*batch*/) const {}
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 

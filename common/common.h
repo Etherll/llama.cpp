@@ -506,6 +506,9 @@ struct common_params {
     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
     bool    n_ubatch_set          = false; // -ub was given; without it --fit grows the ubatch of MoE models in free memory
     bool    n_ubatch_grown        = false; // --fit grew n_ubatch from the default, a refit starts again from the default
+    bool    tkv_pcache_grown      = false; // --fit set LLAMA_TKV_PCACHE (and LLAMA_TKV_SCRATCH if unset): a refit measures again
+    bool    tkv_scratch_grown     = false;
+    bool    tkv_auto_untiered     = false; // --kv-tier auto turned untiered by the fit (host experts, the plain cache fits)
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
