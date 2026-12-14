@@ -2726,7 +2726,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
         {"--ple-cache"}, "N",
-        "MiB of host memory caching rows of a lazily read per-layer embedding table (see --lazy-mode; qwen4exp), 0 = off (default: 0)\n"
+        "MiB of host memory caching rows of a lazily read per-layer embedding table (see --lazy-mode; qwen4exp), 0 = off (default: 1024)\n"
         "each row read from disk costs a whole page, so the cache keeps many more of the rows in use per MiB than the page cache",
         [](common_params & params, int value) {
             if (value < 0) {
@@ -2737,7 +2737,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_PLE_CACHE"));
     add_opt(common_arg(
         {"--ple-prefetch"}, "MODE",
-        "with speculative decoding, read in the per-layer embedding rows of upcoming tokens on a background thread while the drafts are generated (default: off)\n"
+        "with speculative decoding, read in the per-layer embedding rows of upcoming tokens on a background thread while the drafts are generated (default: draft)\n"
         "- off: only the prefetch at the start of each decode\n"
         "- sampled: the token sampled for each slot\n"
         "- draft: the sampled and the draft tokens (more disk reads: rejected drafts are read too)",
