@@ -1008,9 +1008,36 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
+// q8_0 K/V on the D=256 MMA path stay quantized: the tile loads of the kernel dequantize them, so no f16 copy is made.
+// Applies only where switch_ncols1 has q8_0 instances (ncols2 == 8, NVIDIA turing MMA, mask present, no kv_rows).
+static bool ggml_cuda_flash_attn_ext_mma_f16_q8_inline_ok(const ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    if (K->type != GGML_TYPE_Q8_0 || V->type != GGML_TYPE_Q8_0 || Q->ne[0] != 256 || V->ne[0] != 256 ||
+            dst->src[3] == nullptr || dst->src[5] != nullptr) {
+        return false;
+    }
+    // the q8_0 tile loads step through whole blocks: every stride must be a whole number of blocks
+    for (const ggml_tensor * t : {K, V}) {
+        for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+            if (t->nb[i] % ggml_type_size(GGML_TYPE_Q8_0) != 0) {
+                return false;
+            }
+        }
+    }
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    return GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst) == 8;
+}
+
 static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+
+    if (ggml_cuda_flash_attn_ext_mma_f16_q8_inline_ok(dst)) {
+        ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<256, 256, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        return;
+    }
 
     if constexpr (GGML_CUDA_FA_F16_F16) {
         if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
@@ -1666,9 +1693,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = !ggml_cuda_flash_attn_ext_tile_can_use_quant(ggml_cuda_info().devices[device].cc, dst);
             need_f16_V = need_f16_K;
             break;
-        case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;
+            break;
+        case BEST_FATTN_KERNEL_MMA_F16:
+            // q8_0 K/V are dequantized by the MMA tile loads: no f16 copy when the q8_0 route is taken
+            need_f16_K = !ggml_cuda_flash_attn_ext_mma_f16_q8_inline_ok(dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;

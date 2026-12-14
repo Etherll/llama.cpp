@@ -891,6 +891,95 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     }
 };
 
+// q8_0 K/V tiles are dequantized while they are loaded, with the formula of dequantize_block_q8_0_f16 (convert.cu):
+// __hmul2(make_half2(qs.x, qs.y), __half2half2(d)), so the tile holds the same halves as the converted f16 copy.
+// The loads are synchronous (no cp.async) and use the same zero and indirection rules as the half2 loader above.
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, use_sparse, KV_indirection, use_swizzle, block_q8_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q8_0 * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
+            const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
+        constexpr int cpy_ne = 4; // half2 per 16-byte tile chunk; a chunk never straddles a block (16 half2 per block)
+
+        static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
+        static_assert(J % 8 == 0, "bad J");
+        static_assert((J/2) % 16 == 0, "q8_0 tiles must cover whole blocks");
+        GGML_UNUSED(use_cp_async);
+
+        const int chunks_per_row = D2 / cpy_ne;
+
+        auto load_step = [&] __device__ (const int n) {
+            const int stride_k = warp_size >> n;
+            if (stride_k == 0) {
+                return;
+            }
+
+            const int k0_start = stride_k == warp_size ? 0 : chunks_per_row - chunks_per_row % (2*stride_k);
+            const int k0_stop  =                             chunks_per_row - chunks_per_row % (1*stride_k);
+            const int stride_i = warp_size / stride_k;
+
+            if (k0_start == k0_stop) {
+                return;
+            }
+
+#pragma unroll
+            for (int i0 = 0; i0 < I; i0 += nwarps*stride_i) {
+                const int i = i0 + threadIdx.y*stride_i + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+
+                if (i0 + nwarps*stride_i > I && i >= I) {
+                    break;
+                }
+
+#pragma unroll
+                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                    // src is the block row of the cell; nullptr where the half2 loader writes zeros
+                    const block_q8_0 * src = nullptr;
+                    if constexpr (use_sparse) {
+                        const int32_t index = i < i_sup ? indices[k_VKQ_0 + i] : -1;
+                        src = index >= 0 ? KV + int64_t(index)*stride_KV : nullptr;
+                    } else if (!oob_check || i < i_sup) {
+                        if constexpr (KV_indirection) {
+                            const int64_t i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
+                            src = KV + i_KV*stride_KV;
+                        } else {
+                            src = KV + int64_t(k_VKQ_0 + i)*stride_KV;
+                        }
+                    }
+
+                    // chunk k covers half2 pairs k*cpy_ne .. k*cpy_ne + 3 of the row: pair p is block p/16, qs char2 p%16
+                    __align__(16) half2 tmp[cpy_ne];
+                    if (src != nullptr) {
+                        const block_q8_0 * b = src + (k*cpy_ne)/16;
+                        const int p0 = (k*cpy_ne) % 16;
+#pragma unroll
+                        for (int l = 0; l < cpy_ne; ++l) {
+                            const char2 qs = ((const char2 *) b->qs)[p0 + l];
+                            tmp[l] = __hmul2(make_half2(qs.x, qs.y), __half2half2(b->d));
+                        }
+                    } else {
+#pragma unroll
+                        for (int l = 0; l < cpy_ne; ++l) {
+                            tmp[l] = __float2half2_rn(0.0f);
+                        }
+                    }
+
+                    half2 * dst;
+                    if constexpr (use_swizzle) {
+                        dst = ggml_cuda_mma::swizzle<stride_tile>(tile_KV, i*stride_tile + k*cpy_ne, i);
+                    } else {
+                        dst = tile_KV + i*stride_tile + k*cpy_ne;
+                    }
+
+                    ggml_cuda_memcpy_1<16>(dst, tmp);
+                }
+            }
+        };
+        ggml_cuda_unroll<7>{}(load_step);
+    }
+};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool use_sparse, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, use_sparse, KV_indirection, false, half2, float> {
     static __device__ __forceinline__ void load(
@@ -1072,6 +1161,17 @@ static __device__ __forceinline__ void flash_attn_load_tile(
         KV, tile_KV, D2, stride_KV, k_VKQ_0, i_sup, indices, j_0);
 }
 
+// Column offset (half2 units) of a K/V tile. q8_0 is addressed in whole blocks of 16 half2, so the offset must be a
+// multiple of 16: the q8_0 loader asserts that the tile width is whole blocks, and the batch sizes are multiples of it.
+template <typename T>
+static __device__ __forceinline__ const T * fattn_kv_col(const T * KV, const int col2) {
+    return KV + col2;
+}
+
+static __device__ __forceinline__ const block_q8_0 * fattn_kv_col(const block_q8_0 * KV, const int col2) {
+    return KV + col2/16;
+}
+
 // Helper function to get a C++ type for calculating pointer offsets from a ggml type:
 template <ggml_type type>
 static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
@@ -1079,6 +1179,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return half2{};
     } else if constexpr (type == GGML_TYPE_Q4_0) {
         return block_q4_0{};
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
+        return block_q8_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
     } else {
@@ -1601,7 +1703,7 @@ void launch_fattn(
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     int64_t         n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
-    if (use_sparse && !kv_rows && K->ne[3] == 1 && n_rows >= K->ne[1] &&
+    if (need_f16_K && use_sparse && !kv_rows && K->ne[3] == 1 && n_rows >= K->ne[1] &&
             K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
         // the lists of the query tiles overlap and together are longer than the cache: convert each listed cell once
         rows_union.alloc(K->ne[1]);
