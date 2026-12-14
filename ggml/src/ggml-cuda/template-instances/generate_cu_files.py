@@ -114,6 +114,14 @@ for type_k in TYPES_KV_TILE_MMA:
                             ncols1=ncols1, ncols2=ncols2, head_size_kq=head_size_kq, head_size_v=head_size_v,
                             type_k=type_k, type_v=type_v))
 
+# q8_0 K/V on the MMA path: D=256 with ncols2=8 only. The tile loads dequantize q8_0 (ggml_cuda_flash_attn_ext_mma_f16_q8_inline_ok in fattn.cu).
+for ncols1 in [1, 2, 4, 8]:
+    with open(f"fattn-mma-f16-instance-q8_0-q8_0-ncols1_{ncols1}-ncols2_8.cu", "w") as f:
+        f.write(SOURCE_FATTN_MMA_START)
+        f.write(SOURCE_FATTN_MMA_CASE.format(
+            ncols1=ncols1, ncols2=8, head_size_kq=256, head_size_v=256,
+            type_k="GGML_TYPE_Q8_0", type_v="GGML_TYPE_Q8_0"))
+
 for type in TYPES_MMQ:
     with open(f"mmq-instance-{get_short_name(type)}.cu", "w") as f:
         f.write(SOURCE_MMQ.format(type=type))
