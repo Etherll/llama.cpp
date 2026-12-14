@@ -213,3 +213,8 @@ LLAMA_API void llama_mtp_verify_kv_allow(bool allow);
 
 // opt-in set and allowed
 LLAMA_API bool llama_mtp_verify_kv_enabled();
+
+// staging API: read in, on a background thread, the rows of lazily read tensors (per-layer embeddings) that the given
+// tokens need, ahead of the decode that uses them; toks is one sequence in order, its first tokens serving as the
+// context of the later ones (a no-op for models without such tensors)
+LLAMA_API void llama_prefetch_tokens(const struct llama_context * ctx, const llama_token * toks, int32_t n_toks);

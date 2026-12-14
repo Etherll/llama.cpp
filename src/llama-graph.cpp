@@ -146,15 +146,15 @@ bool llm_graph_host_rows_supported(const ggml_tensor * tab) {
     return tab->type == GGML_TYPE_F32 || ggml_get_type_traits(tab->type)->to_float != nullptr;
 }
 
-void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst) {
+// convert n_ids rows of tab into dst, row i read from src_of(i)
+template <typename F>
+static void llm_graph_host_rows_convert(const ggml_tensor * tab, int64_t n_ids, float * dst, F src_of) {
     const int64_t nc = tab->ne[0];
     const ggml_to_float_t to_float = tab->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(tab->type)->to_float;
 
     auto run = [&](int64_t i0, int64_t i1) {
         for (int64_t i = i0; i < i1; ++i) {
-            const int64_t r = ids[i];
-            GGML_ASSERT(r >= 0 && r < tab->ne[1]);
-            const char * src = (const char *) tab->data + r*tab->nb[1];
+            const char * src = src_of(i);
             if (to_float) {
                 to_float(src, dst + i*nc, nc);
             } else {
@@ -180,6 +180,101 @@ void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64
     run(0, std::min<int64_t>(n_ids, per));
     for (auto & w : workers) {
         w.join();
+    }
+}
+
+void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst) {
+    llm_graph_host_rows_convert(tab, n_ids, dst, [&](int64_t i) {
+        const int64_t r = ids[i];
+        GGML_ASSERT(r >= 0 && r < tab->ne[1]);
+        return (const char *) tab->data + r*tab->nb[1];
+    });
+}
+
+static constexpr size_t LLM_HOST_ROW_CACHE_WAYS = 8;
+
+llm_graph_host_row_cache::llm_graph_host_row_cache(size_t row_bytes, size_t size_bytes) : row_bytes(row_bytes) {
+    n_sets = std::max<size_t>(1, size_bytes / (LLM_HOST_ROW_CACHE_WAYS * (row_bytes + sizeof(int32_t) + sizeof(uint32_t))));
+    tags.assign(n_sets * LLM_HOST_ROW_CACHE_WAYS, -1);
+    ages.assign(n_sets * LLM_HOST_ROW_CACHE_WAYS, 0);
+    data.reset(new char[n_sets * LLM_HOST_ROW_CACHE_WAYS * row_bytes]); // not zeroed, so not committed up front
+}
+
+size_t llm_graph_host_row_cache::first_way(int32_t row) const {
+    // the row ids of a hashed table are spread already, the multiply only decorrelates them from the set count
+    return (size_t) ((((uint64_t) (uint32_t) row) * 0x9E3779B97F4A7C15ull) >> 32) % n_sets * LLM_HOST_ROW_CACHE_WAYS;
+}
+
+const char * llm_graph_host_row_cache::find(int32_t row) {
+    const size_t b = first_way(row);
+    for (size_t w = b; w < b + LLM_HOST_ROW_CACHE_WAYS; ++w) {
+        if (tags[w] == row) {
+            ages[w] = ++tick;
+            return data.get() + w * row_bytes;
+        }
+    }
+    return nullptr;
+}
+
+bool llm_graph_host_row_cache::contains(int32_t row) const {
+    const size_t b = first_way(row);
+    for (size_t w = b; w < b + LLM_HOST_ROW_CACHE_WAYS; ++w) {
+        if (tags[w] == row) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void llm_graph_host_row_cache::insert(int32_t row, const char * src) {
+    const size_t b = first_way(row);
+    size_t v = b;
+    for (size_t w = b; w < b + LLM_HOST_ROW_CACHE_WAYS; ++w) {
+        if (tags[w] == row) {
+            return; // a row repeated within one gather
+        }
+        if (tags[v] >= 0 && (tags[w] < 0 || ages[w] < ages[v])) {
+            v = w;
+        }
+    }
+    tags[v] = row;
+    ages[v] = ++tick;
+    memcpy(data.get() + v * row_bytes, src, row_bytes);
+}
+
+void llm_graph_host_get_rows_cached(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst,
+        llm_graph_host_row_cache & cache, int64_t n_prefetch) {
+    std::lock_guard<std::mutex> lock(cache.mtx);
+
+    auto & src  = cache.scratch_src;
+    auto & miss = cache.scratch_miss;
+    auto & pf   = cache.scratch_pf;
+    src.resize(n_ids);
+    miss.clear();
+    pf.clear();
+
+    for (int64_t i = 0; i < n_ids; ++i) {
+        const int32_t r = ids[i];
+        GGML_ASSERT(r >= 0 && r < tab->ne[1]);
+        if (const char * c = cache.find(r)) {
+            src[i] = c;
+        } else {
+            src[i] = (const char *) tab->data + (int64_t) r*tab->nb[1];
+            miss.push_back(i);
+            if (i < n_prefetch) {
+                pf.push_back(r);
+            }
+        }
+    }
+    if (!pf.empty()) {
+        llama_prefetch_rows(tab, pf.data(), pf.size());
+    }
+
+    llm_graph_host_rows_convert(tab, n_ids, dst, [&](int64_t i) { return src[i]; });
+
+    // only after the conversion: an insert can evict a row that this gather reads from the cache
+    for (const int64_t i : miss) {
+        cache.insert(ids[i], src[i]);
     }
 }
 

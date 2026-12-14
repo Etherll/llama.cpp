@@ -2647,6 +2647,7 @@ static struct llama_model_params common_model_params_to_llama_impl(common_params
         mparams.load_mode = common_moe_cache_load_mode(params, mparams.load_mode, params.n_gpu_layers, experts_on_host);
     }
     mparams.lazy_mode = params.lazy_mode;
+    mparams.ple_cache_mib = params.ple_cache_mib;
     mparams.tensor_split    = params.tensor_split;
     mparams.check_tensors   = params.check_tensors;
     mparams.use_extra_bufts = !params.no_extra_bufts;

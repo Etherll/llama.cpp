@@ -15,6 +15,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include <mutex>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -137,6 +138,41 @@ using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 
 // dst[i] = row ids[i] of host table tab as F32, same conversion as CPU GET_ROWS (bitwise equal)
 bool llm_graph_host_rows_supported(const ggml_tensor * tab);
+
+// raw rows of one host table, kept by row id (set-associative, LRU within a set)
+// a lazily read table faults in a whole page per row it reads, so a row cache holds far more of the rows in use per
+// byte than the page cache does; the cache memory is committed as rows arrive
+struct llm_graph_host_row_cache {
+    llm_graph_host_row_cache(size_t row_bytes, size_t size_bytes);
+
+    const char * find(int32_t row);           // marks the row as used
+    bool         contains(int32_t row) const;
+    void         insert(int32_t row, const char * src);
+
+    size_t n_rows() const { return tags.size(); }
+
+    std::mutex mtx; // guards everything here, the scratch included
+
+    std::vector<const char *> scratch_src;
+    std::vector<int64_t>      scratch_miss;
+    std::vector<int32_t>      scratch_pf;
+
+private:
+    size_t first_way(int32_t row) const;
+
+    size_t row_bytes;
+    size_t n_sets;
+    uint32_t tick = 0;
+
+    std::vector<int32_t>    tags; // -1: empty
+    std::vector<uint32_t>   ages;
+    std::unique_ptr<char[]> data;
+};
+
+// llm_graph_host_get_rows() through a row cache: rows in the cache skip the table, the others are read from it (the
+// misses among the first n_prefetch ids get one batched readahead first) and then cached
+void llm_graph_host_get_rows_cached(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst,
+        llm_graph_host_row_cache & cache, int64_t n_prefetch);
 void llm_graph_host_get_rows(const ggml_tensor * tab, const int32_t * ids, int64_t n_ids, float * dst);
 
 class llm_graph_input_embd : public llm_graph_input_i {

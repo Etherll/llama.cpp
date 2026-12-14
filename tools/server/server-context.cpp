@@ -4283,6 +4283,17 @@ private:
                         };
 
                         drafting.push_back(&slot);
+
+                        // the sampled token's PLE rows are read in while the drafts are generated
+                        if (params_base.ple_prefetch != COMMON_PLE_PREFETCH_OFF) {
+                            const size_t n = slot.prompt.tokens.size();
+                            const llama_token toks[3] = {
+                                n >= 2 ? slot.prompt.tokens[n - 2] : LLAMA_TOKEN_NULL,
+                                n >= 1 ? slot.prompt.tokens[n - 1] : LLAMA_TOKEN_NULL,
+                                slot.sampled,
+                            };
+                            llama_prefetch_tokens(ctx_tgt, toks, 3);
+                        }
                     }
                 }
             }
@@ -4293,6 +4304,22 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+
+            // the drafts' PLE rows are read in during the checkpoints and the batch setup
+            if (params_base.ple_prefetch == COMMON_PLE_PREFETCH_DRAFT) {
+                iterate(drafting, [&](server_slot & slot) {
+                    if (slot.spec_draft.empty()) {
+                        return;
+                    }
+                    const size_t n = slot.prompt.tokens.size();
+                    std::vector<llama_token> toks;
+                    toks.reserve(slot.spec_draft.size() + 2);
+                    toks.push_back(n >= 1 ? slot.prompt.tokens[n - 1] : LLAMA_TOKEN_NULL);
+                    toks.push_back(slot.sampled);
+                    toks.insert(toks.end(), slot.spec_draft.begin(), slot.spec_draft.end());
+                    llama_prefetch_tokens(ctx_tgt, toks.data(), (int32_t) toks.size());
+                });
+            }
         }
 
         // make checkpoints if needed

@@ -11,10 +11,14 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+struct llama_memory_range;
+class llama_prefetch_worker;
 
 struct llama_cparams;
 struct llama_ubatch;
@@ -1046,6 +1050,12 @@ struct llama_model {
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 
+    // rows of a lazily read per_layer_tok_embd kept in host memory (llama_model_params.ple_cache_mib), or null
+    std::unique_ptr<llm_graph_host_row_cache> ple_row_cache;
+
+    // read memory ranges in on a background thread (started on first use)
+    void prefetch_async(std::vector<struct llama_memory_range> mr) const;
+
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
 
@@ -1119,6 +1129,13 @@ struct llama_model {
     // lazily mapped weights for this batch can start while the device still runs the previous one
     virtual void prefetch_batch(const llama_batch & /*batch*/) const {}
 
+    // read in the rows that toks[i] needs from lazily read tensors, ahead of the decode that uses them, for each i whose
+    // predecessors (the model's context window) are in toks; for callers that know upcoming tokens early (llama_prefetch_tokens)
+    virtual void prefetch_tokens(const llama_token * /*toks*/, int32_t /*n_toks*/) const {}
+
+    // whether the graph reads per_layer_tok_embd through ple_row_cache (--ple-cache)
+    virtual bool uses_ple_row_cache() const { return false; }
+
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
@@ -1155,6 +1172,10 @@ protected:
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+private:
+    mutable std::mutex                             prefetch_worker_mtx;
+    mutable std::unique_ptr<llama_prefetch_worker> prefetch_worker;
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

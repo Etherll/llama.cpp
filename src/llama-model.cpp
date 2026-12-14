@@ -1631,6 +1631,14 @@ llama_model::~llama_model() {
     }
 }
 
+void llama_model::prefetch_async(llama_memory_ranges mr) const {
+    std::lock_guard<std::mutex> lock(prefetch_worker_mtx);
+    if (!prefetch_worker) {
+        prefetch_worker = std::make_unique<llama_prefetch_worker>();
+    }
+    prefetch_worker->push(std::move(mr));
+}
+
 void llama_model_base::load_stats(llama_model_loader & ml) {
     pimpl->n_elements = ml.n_elements;
     pimpl->n_bytes = ml.n_bytes;
@@ -2362,6 +2370,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+    // only a table read on demand gains from a row cache, a resident one is read from memory anyway; the table has
+    // its buffer from here on, which llm_graph_host_rows_supported() checks
+    if (params.ple_cache_mib > 0 && per_layer_tok_embd && can_prefetch.count(per_layer_tok_embd) &&
+            uses_ple_row_cache() && llm_graph_host_rows_supported(per_layer_tok_embd)) {
+        ple_row_cache = std::make_unique<llm_graph_host_row_cache>(
+                per_layer_tok_embd->nb[1], (size_t) params.ple_cache_mib << 20);
+        LLAMA_LOG_INFO("%s: caching up to %zu rows of '%s' in %d MiB of host memory\n", __func__,
+                ple_row_cache->n_rows(), per_layer_tok_embd->name, params.ple_cache_mib);
     }
 
     load_tensors_hadamard();
@@ -4242,6 +4260,7 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.ple_cache_mib               =*/ 0,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
