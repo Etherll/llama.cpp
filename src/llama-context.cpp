@@ -6934,3 +6934,7 @@ llama_context * llama_get_ctx_other(struct llama_context * ctx) {
 void llama_sched_reserve(struct llama_context * ctx) {
     ctx->sched_reserve();
 }
+
+void llama_prefetch_tokens(const llama_context * ctx, const llama_token * toks, int32_t n_toks) {
+    ctx->get_model().prefetch_tokens(toks, n_toks);
+}

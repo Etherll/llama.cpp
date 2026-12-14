@@ -122,6 +122,13 @@ enum llama_example {
     LLAMA_EXAMPLE_COUNT,
 };
 
+// reading in the per-layer embedding rows of upcoming tokens ahead of their decode (--ple-prefetch)
+enum common_ple_prefetch {
+    COMMON_PLE_PREFETCH_OFF,     // only the batch-level prefetch in decode
+    COMMON_PLE_PREFETCH_SAMPLED, // each slot's sampled token, while the drafts are generated
+    COMMON_PLE_PREFETCH_DRAFT,   // also the draft tokens, read even when the target rejects them
+};
+
 enum common_sampler_type {
     COMMON_SAMPLER_TYPE_NONE        = 0,
     COMMON_SAMPLER_TYPE_DRY         = 1,
@@ -544,6 +551,8 @@ struct common_params {
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
 
     enum llama_lazy_mode lazy_mode = LLAMA_LAZY_MODE_AUTO; // on-demand reading of tensors marked by the arch
+    int32_t ple_cache_mib = 0;                              // host memory caching rows of a lazily read PLE table, MiB
+    enum common_ple_prefetch ple_prefetch = COMMON_PLE_PREFETCH_OFF; // server: read in PLE rows of upcoming tokens early
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;

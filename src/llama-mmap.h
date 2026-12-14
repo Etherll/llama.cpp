@@ -1,7 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -100,3 +103,22 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// reads memory ranges in on a background thread: one batched readahead, then one read per page, so a later access
+// neither waits on the disk nor takes a page fault
+class llama_prefetch_worker {
+public:
+    llama_prefetch_worker();
+    ~llama_prefetch_worker();
+
+    void push(llama_memory_ranges mr);
+
+private:
+    void run();
+
+    std::mutex              mtx;
+    std::condition_variable cv;
+    llama_memory_ranges     queue;
+    bool                    stop = false;
+    std::thread             thread;
+};

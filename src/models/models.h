@@ -3255,6 +3255,8 @@ struct llama_model_qwen4exp : public llama_model_base {
     class llm_graph_input_kpool;
 
     void prefetch_batch(const llama_batch & batch) const override;
+    void prefetch_tokens(const llama_token * toks, int32_t n_toks) const override;
+    bool uses_ple_row_cache() const override;
 
     // tokens of the current batch whose PLE rows prefetch_batch() already advised; the PLE input skips them
     mutable std::atomic<int64_t> ple_prefetched { 0 };

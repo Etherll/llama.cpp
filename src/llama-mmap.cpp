@@ -1324,3 +1324,53 @@ void llama_prefetch(llama_memory_ranges mr) {
     GGML_UNUSED(mr);
 #endif
 }
+
+llama_prefetch_worker::llama_prefetch_worker() : thread([this] { run(); }) {}
+
+llama_prefetch_worker::~llama_prefetch_worker() {
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        stop = true;
+    }
+    cv.notify_one();
+    thread.join();
+}
+
+void llama_prefetch_worker::push(llama_memory_ranges mr) {
+    if (mr.empty()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        queue.insert(queue.end(), mr.begin(), mr.end());
+    }
+    cv.notify_one();
+}
+
+void llama_prefetch_worker::run() {
+    // a lower bound on the page size is enough: a larger page is only read more than once
+    constexpr uintptr_t page = 4096;
+
+    llama_memory_ranges mr;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait(lock, [&] { return stop || !queue.empty(); });
+            if (stop) {
+                return;
+            }
+            mr.swap(queue);
+        }
+
+        // advise all ranges first so the reads go out together, then map each page in
+        llama_prefetch(mr);
+        for (const auto & r : mr) {
+            const uintptr_t beg = (uintptr_t) r.addr & ~(page - 1);
+            const uintptr_t end = (uintptr_t) r.addr + r.size;
+            for (uintptr_t p = beg; p < end; p += page) {
+                (void) *(const volatile char *) p;
+            }
+        }
+        mr.clear();
+    }
+}

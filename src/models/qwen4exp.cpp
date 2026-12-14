@@ -1,5 +1,6 @@
 #include "models.h"
 #include "llama-impl.h"
+#include "llama-mmap.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -1606,11 +1607,14 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t n_rows = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return rows ? rows->ne[0] == n_rows : emb->ne[1] == n_rows;
     }
 
+    // either the row ids for an in-graph GET_ROWS, or the rows themselves when they are gathered on the host
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
     ggml_tensor * sel  = nullptr;   // I32 [ple_n_heads * n_tokens], row-paired table only
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens], host gather only
 
     const llama_model & model;
 
@@ -1619,6 +1623,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<float>       emb_rows;
 };
 
 // the PLE table rows of one token, given its n-gram context ctx[0..n_gram) (the token, then its predecessors
@@ -1638,6 +1643,66 @@ static void qwen4exp_ple_rows(const llama_hparams & hparams, const int64_t * ctx
             out[h_i] = (int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]);
         }
     }
+}
+
+// LLAMA_QWEN4EXP_HOST_GATHER=0: gather the PLE rows with an in-graph GET_ROWS (a CPU split ahead of the first device
+// split) instead of in set_input (bitwise the same rows), as LLAMA_DSV41_HOST_GATHER does for the Engram tables
+static bool qwen4exp_host_gather() {
+    static const bool on = [] {
+        const char * v = getenv("LLAMA_QWEN4EXP_HOST_GATHER");
+        return !v || atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool llama_model_qwen4exp::uses_ple_row_cache() const {
+    return qwen4exp_host_gather() && per_layer_tok_embd && per_layer_tok_embd->ne[0] == (int64_t) hparams.ple_head_dim;
+}
+
+// read in the PLE rows of toks[i] (i >= n_gram - 1, the tokens before it being its context) on the prefetch thread,
+// skipping the rows the row cache holds already
+void llama_model_qwen4exp::prefetch_tokens(const llama_token * toks, int32_t n_toks) const {
+    const ggml_tensor * ple = per_layer_tok_embd;
+    if (!ple || !can_prefetch.count(ple) || !llm_graph_host_rows_supported(ple)) {
+        return;
+    }
+
+    const int64_t n_gram  = hparams.ple_ngram_size;
+    const int64_t n_heads = hparams.ple_n_heads;
+    const int64_t eos     = hparams.ple_eos_token_id;
+    const bool    paired  = ple->ne[0] == 2*hparams.ple_head_dim;
+
+    std::vector<int64_t> ctx(n_gram);
+    std::vector<int32_t> idx(n_heads);
+    llama_memory_ranges  mr;
+
+    std::unique_lock<std::mutex> lock;
+    if (ple_row_cache) {
+        lock = std::unique_lock<std::mutex>(ple_row_cache->mtx);
+    }
+    for (int64_t i = n_gram - 1; i < n_toks; ++i) {
+        // the same window as set_input(): an EOS cuts everything at or before it, a missing token reads as EOS
+        ctx[0] = toks[i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const llama_token t = cut ? LLAMA_TOKEN_NULL : toks[i - s];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        qwen4exp_ple_rows(hparams, ctx.data(), idx.data());
+        for (const int32_t id : idx) {
+            const int32_t r = paired ? id >> 1 : id;
+            if (ple_row_cache && ple_row_cache->contains(r)) {
+                continue;
+            }
+            mr.push_back({ (const char *) ple->data + (size_t) r*ple->nb[1], ggml_row_size(ple->type, ple->ne[0]) });
+        }
+    }
+    if (lock.owns_lock()) {
+        lock.unlock();
+    }
+
+    prefetch_async(std::move(mr));
 }
 
 // advise the PLE rows of a token batch before decode() waits for the previous ubatch, so the reads of the lazily
@@ -1742,6 +1807,33 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         qwen4exp_ple_rows(hparams, ctx.data(), idx.data() + i * n_heads);
     }
 
+    ggml_tensor * ple = model.per_layer_tok_embd;
+
+    // the rows to advise: prefetch_batch() advised every token with its predecessors in the batch, the first ones of
+    // the ubatch may lack theirs there, so only they are left
+    int64_t n_pf = 0;
+    if (model.can_prefetch.count(ple)) {
+        auto & covered = static_cast<const llama_model_qwen4exp &>(model).ple_prefetched;
+        const bool pre = covered >= n_tokens;
+        covered = pre ? covered - n_tokens : 0;
+        n_pf = (pre ? std::min(n_tokens, n_prev) : n_tokens) * n_heads;
+    }
+
+    if (emb) {
+        // host gather: same rows and conversion as the CPU GET_ROWS
+        emb_rows.resize(idx.size()*ple->ne[0]);
+        if (model.ple_row_cache) {
+            llm_graph_host_get_rows_cached(ple, idx.data(), (int64_t) idx.size(), emb_rows.data(), *model.ple_row_cache, n_pf);
+        } else {
+            if (n_pf > 0) {
+                llama_prefetch_rows(ple, idx.data(), n_pf);
+            }
+            llm_graph_host_get_rows(ple, idx.data(), (int64_t) idx.size(), emb_rows.data());
+        }
+        ggml_backend_tensor_set(emb, emb_rows.data(), 0, emb_rows.size()*sizeof(float));
+        return;
+    }
+
     // row-paired table: gather stored row id/2, then keep half id%2 of each gathered pair
     if (sel) {
         std::vector<int32_t> half(idx.size());
@@ -1752,19 +1844,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(sel, half.data(), 0, half.size()*ggml_element_size(sel));
     }
 
-    {
-        ggml_tensor * ple = model.per_layer_tok_embd;
-
-        const bool prefetch = model.can_prefetch.count(ple);
-        if (prefetch) {
-            // prefetch_batch() advised every token with its predecessors in the batch; the first ones of the ubatch
-            // may lack theirs there, so only they are left
-            auto & covered = static_cast<const llama_model_qwen4exp &>(model).ple_prefetched;
-            const bool pre = covered >= n_tokens;
-            covered = pre ? covered - n_tokens : 0;
-            const int64_t n_pf = pre ? std::min(n_tokens, n_prev) : n_tokens;
-            llama_prefetch_rows(ple, idx.data(), n_pf * n_heads);
-        }
+    if (n_pf > 0) {
+        llama_prefetch_rows(ple, idx.data(), n_pf);
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1811,6 +1892,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
+
+    const ggml_tensor * tab = model.per_layer_tok_embd;
+    if (qwen4exp_host_gather() && llm_graph_host_rows_supported(tab) && tab->ne[0] == (int64_t) hparams.ple_head_dim) {
+        // host-resident table: rows are gathered in set_input, so no CPU split runs ahead of the device
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_name(ple_inp->emb, "ple_rows_in");
+        ggml_set_input(ple_inp->emb);
+        ggml_tensor * emb = ple_inp->emb;
+        res->add_input(std::move(ple_inp));
+
+        if (model.per_layer_tok_embd_s) {
+            emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
+        }
+        emb = ggml_reshape_2d(ctx0, emb, hparams.ple_head_dim * n_heads, n_tokens);
+        cb(emb, "ple_embd", -1);
+
+        return emb;
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
