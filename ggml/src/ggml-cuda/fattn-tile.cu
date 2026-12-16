@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "fattn-tile.cuh"
 
 template <ggml_type type_K, ggml_type type_V>
@@ -83,10 +83,9 @@ bool ggml_cuda_flash_attn_ext_tile_can_use_quant(const int cc, const ggml_tensor
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    // Default: RDNA4 only (measured on gfx1200 and gfx1201). GGML_CUDA_FA_TILE_QUANT=0 always converts quantized K/V to FP16,
-    // GGML_CUDA_FA_TILE_QUANT=1 also reads them directly on other GPUs.
-    static const int mode = [] { const char * e = getenv("GGML_CUDA_FA_TILE_QUANT"); return e ? atoi(e) : -1; }();
-    if (mode == 0 || (mode < 0 && !GGML_CUDA_CC_IS_RDNA4(cc))) {
+    // GGML_CUDA_FA_TILE_QUANT=0 always converts quantized K/V to FP16 on the host.
+    static const bool disabled = [] { const char * e = getenv("GGML_CUDA_FA_TILE_QUANT"); return e && atoi(e) == 0; }();
+    if (disabled) {
         return false;
     }
 

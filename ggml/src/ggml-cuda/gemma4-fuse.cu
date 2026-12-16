@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "gemma4-fuse.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
 
 #include "convert.cuh"
 #include "graph.cuh"

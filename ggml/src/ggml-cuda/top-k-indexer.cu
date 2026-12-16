@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "top-k-indexer.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 
 #include <algorithm>
 #include <climits>

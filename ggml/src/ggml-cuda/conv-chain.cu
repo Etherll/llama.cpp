@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "conv-chain.cuh"
+#include "common-context.cuh"
+#include "common-launch.cuh"
 #include "ggml-impl.h"
 
 #include <cstring>

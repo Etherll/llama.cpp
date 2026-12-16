@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "hc-mix.cuh"
+#include "common-reduce.cuh"
 #include "cp-async.cuh"
 #include "graph.cuh"
+#include "quantize-types.cuh"
 #include "vecdotq.cuh"
 
 #include "ggml-cuda.h"

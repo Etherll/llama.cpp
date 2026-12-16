@@ -2,7 +2,9 @@
 #include <cstdint>
 
 #include "argmax.cuh"
-#include "common.cuh"
+#include "common-launch.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include "sum.cuh"
 
 #include <cstdlib>

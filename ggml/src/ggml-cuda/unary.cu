@@ -1,3 +1,6 @@
+#include "common-context.cuh"
+#include "common-reduce.cuh"
+#include "common-launch.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 

@@ -64,9 +64,10 @@ struct llama_cparams {
     uint32_t kv_resident; // see llama_context_params, 0 = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
-    bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
-    bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
-    uint32_t logits_topk;          // device top-k of small decodes, see llama_set_logits_topk()
+    bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
+    bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
+    bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    uint32_t logits_topk;           // device top-k of small decodes, see llama_set_logits_topk()
 
     enum llama_context_type ctx_type;
     bool draft_head_full = false; // MTP: skip the restricted draft head for this ubatch, see llama_set_draft_head_full()

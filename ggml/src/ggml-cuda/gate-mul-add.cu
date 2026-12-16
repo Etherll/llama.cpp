@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #include "gate-mul-add.cuh"
+#include "common-launch.cuh"
 #include "unary.cuh"
 
 #include <cstdlib>

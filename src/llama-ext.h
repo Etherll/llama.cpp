@@ -35,6 +35,10 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+// instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
@@ -125,10 +129,24 @@ LLAMA_API size_t llama_model_moe_cache_min_size(const struct llama_model * model
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// the MoE cache layers that a device keeps in its compute buffer while only small ubatches run
+// Useful for testing purposes.
+struct llama_test_moe_cache_borrow_info {
+    int32_t  n_layers; // 0 if none
+    uint32_t n_tokens; // the ubatches of up to this many tokens keep them
+    int64_t  n_fill;   // times they were filled
+};
+
+LLAMA_API llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
+
+// sequence state layout and RoPE settings, independent of the tokens in the context
+// callers must also check the model weights and adapters
+LLAMA_API uint64_t llama_state_seq_compat_id(const llama_context * ctx);
 
 // Turn the KV cache attention rotation on or off for the contexts created from this model.
 // Useful for testing purposes.
@@ -159,6 +177,9 @@ LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch
 // n_embd_out pooled values, or 1 score for an option span of a decision head
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
+// max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads
+LLAMA_API uint32_t llama_n_spans_max(const struct llama_context * ctx);
+
 // entries packed after a shared prefix in one sequence, contexts without memory only
 // 0 (default) is seen by all, scope k > 0 is hidden from other scopes in full attn layers
 LLAMA_API bool llama_batch_ext_set_attn_scope(struct llama_batch_ext * batch, int32_t idx, int32_t scope);
@@ -169,6 +190,9 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 // Run a pending scheduler reserve now instead of on the next decode, e.g. so that the memory breakdown of an
 // allocation-free context reflects flags that change the graph shape
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
+
+// Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
+LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
 //
 // model/context data extraction

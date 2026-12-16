@@ -2,6 +2,8 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 #include "moe-cache.cuh"
+#include "common-context.cuh"
+#include "common-reduce.cuh"
 #include <cstring>
 
 // device-side lookup of the MoE expert cache, see ggml_moe_cache_lookup and llama-moe-cache.cpp

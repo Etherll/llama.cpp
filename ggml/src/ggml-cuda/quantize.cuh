@@ -1,7 +1,7 @@
 #pragma once
 
 #include "common.cuh"
-#include "mmq.cuh"
+#include "quantize-types.cuh"
 
 #include <cstdint>
 
@@ -12,6 +12,9 @@ static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk 
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
+
+// The layout of the scales in the q8_1 data that quantize_mmq_q8_1_cuda writes for the src0 type.
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x);
 
 void quantize_row_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy,
@@ -74,10 +77,11 @@ static inline bool quantize_mmq_few_id_use_hash(const int64_t n_experts, const i
         n_experts < (int64_t(1) << (32 - MMQ_FEW_ID_KEY_SHIFT));
 }
 
+// The dst rows of the skipped slots (id -1) are zeroed here: dst has the type type_dst, its strides are in units of its values.
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
         int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max,
-        float * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, cudaStream_t stream);
+        void * dst, int64_t nrows_dst, int64_t stride_channel_dst, int64_t stride_col_dst, ggml_type type_dst, cudaStream_t stream);
 
 // src1 of the few-row MMQ for RDNA3 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
 // Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:

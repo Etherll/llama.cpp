@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "fattn-banded.cuh"
 #include "fattn.cuh"

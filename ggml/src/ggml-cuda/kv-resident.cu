@@ -13,6 +13,7 @@
 // never change, so captured CUDA graphs stay valid.
 
 #include "kv-resident.cuh"
+#include "common-context.cuh"
 
 #include "ggml-backend-impl.h"
 #include "ggml-cuda.h"

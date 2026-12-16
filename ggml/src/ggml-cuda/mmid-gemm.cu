@@ -254,17 +254,6 @@ bool ggml_cuda_should_use_mmid_gemm(const ggml_tensor * dst, const int cc) {
     return true;
 }
 
-// mm_ids_helper with or without a leading pool argument (the counting-sort helper takes one)
-template <typename... Args>
-static auto mmid_gemm_ids_helper(int, ggml_cuda_pool & pool, Args... args) -> decltype(ggml_cuda_launch_mm_ids_helper(pool, args...)) {
-    ggml_cuda_launch_mm_ids_helper(pool, args...);
-}
-
-template <typename... Args>
-static void mmid_gemm_ids_helper(long, ggml_cuda_pool &, Args... args) {
-    ggml_cuda_launch_mm_ids_helper(args...);
-}
-
 template <typename T2>
 static void launch_mmid_gemm(
         const T2 * x, const T2 * y, float * dst, const int32_t * ids, const int32_t * ids_dst,
@@ -320,9 +309,9 @@ void ggml_cuda_mul_mat_id_gemm(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t stride_token_dst = nb2 / sizeof(float);
 
     // the helper also zeroes the dst rows of the skipped slots (id -1), their tiles are empty
-    mmid_gemm_ids_helper(0, ctx.pool(), (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+    ggml_cuda_launch_mm_ids_helper(ctx.pool(), (const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
         n_experts, n_tokens, n_expert_used, ne11, MMID_GEMM_BN, si1, sis1, /*write_inverse =*/ false,
-        (float *) dst->data, ne0, stride_slot_dst, stride_token_dst, stream);
+        (float *) dst->data, ne0, stride_slot_dst, stride_token_dst, GGML_TYPE_F32, stream);
     CUDA_CHECK(cudaGetLastError());
 
     // src1 rounded to the type of src0, as the per-expert cuBLAS path does

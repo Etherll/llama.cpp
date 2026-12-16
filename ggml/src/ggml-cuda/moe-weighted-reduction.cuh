@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // one output element of the expert reduction: sum over the experts in order of (expert * scale) * router weight
 // (shared by moe_weighted_reduction_f32 and the fused MoE tail, so both round alike)

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "moe-down-plan.cuh"
+#include "common-context.cuh"
 
 // A fork point of a concurrent region (and, with the shared expert side
 // stream, of that stream) ends the match. fork_at() covers both when present.
